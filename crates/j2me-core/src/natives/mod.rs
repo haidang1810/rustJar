@@ -61,6 +61,7 @@ pub(crate) fn native_class(name: &str) -> Option<ClassDef> {
         interfaces: nc.ifaces.iter().map(|&i| i.into()).collect(),
         constants: Vec::new(),
         strings: "".into(),
+        ref_slots: 0,
         fields: nc.fields.iter().map(|&(n, d, f)| (n.into(), d.into(), f, None)).collect(),
         methods: nc
             .methods

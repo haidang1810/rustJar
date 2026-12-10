@@ -199,13 +199,13 @@ pub fn analyze(source: &dyn ClassSource, class_files: &[String]) -> Report {
         // External references.
         let utf8 = |i: u16| crate::classfile::utf8_at(&cf.constants, &cf.strings, i).unwrap_or("").to_string();
         let class_name = |i: u16| match cf.constants.get(i as usize) {
-            Some(Constant::Class(n)) => utf8(*n),
+            Some(Constant::Class { name, .. }) => utf8(*name),
             _ => String::new(),
         };
         for c in &cf.constants {
             match c {
-                Constant::Class(n) => {
-                    let mut cn = utf8(*n);
+                Constant::Class { name, .. } => {
+                    let mut cn = utf8(*name);
                     // Strip array dimensions to the element class.
                     if cn.starts_with('[') {
                         let t = cn.trim_start_matches('[');
@@ -219,9 +219,9 @@ pub fn analyze(source: &dyn ClassSource, class_files: &[String]) -> Report {
                         r.external.entry(cn).or_default();
                     }
                 }
-                Constant::FieldRef { class, nat }
-                | Constant::MethodRef { class, nat }
-                | Constant::InterfaceMethodRef { class, nat } => {
+                Constant::FieldRef { class, nat, .. }
+                | Constant::MethodRef { class, nat, .. }
+                | Constant::InterfaceMethodRef { class, nat, .. } => {
                     let is_method = !matches!(c, Constant::FieldRef { .. });
                     let cn = class_name(*class);
                     let (mn, md) = match cf.constants.get(*nat as usize) {

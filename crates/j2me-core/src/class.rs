@@ -12,7 +12,9 @@ use crate::Vm;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClassId(pub u32);
 
+/// Packed to 6 bytes so that `Resolved` (and vtables) stay small.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C, packed(2))]
 pub struct MethodId {
     pub class: ClassId,
     pub index: u16,
@@ -103,6 +105,7 @@ pub struct Class {
     pub constants: Box<[Constant]>,
     /// Text of the Utf8 constants.
     pub strings: Box<str>,
+    /// Resolution of the resolvable constants, by `classfile::ref_slot`.
     pub resolved: Box<[Resolved]>,
     pub methods: Vec<Method>,
     pub fields: Vec<Field>,
@@ -134,18 +137,35 @@ impl Class {
             None => Err(VmError::ClassFormat(format!("{}: constant {i} is not Utf8", self.name))),
         }
     }
+    /// Resolution-table slot of constant `i`.
+    #[inline]
+    pub fn rslot(&self, i: u16) -> Option<usize> {
+        self.constants.get(i as usize).and_then(classfile::ref_slot).map(|s| s as usize)
+    }
+    #[inline]
+    pub fn resolved_at(&self, i: u16) -> Option<&Resolved> {
+        self.rslot(i).and_then(|s| self.resolved.get(s))
+    }
+    /// Resolution entry of constant `i`. Callers resolved the constant first, which fails for a
+    /// constant of a kind that cannot be resolved.
+    pub fn resolved_mut(&mut self, i: u16) -> &mut Resolved {
+        match self.rslot(i) {
+            Some(s) => &mut self.resolved[s],
+            None => panic!("{}: constant {i} is not resolvable", self.name),
+        }
+    }
     pub fn class_ref_name(&self, i: u16) -> Result<&str, VmError> {
         match self.constants.get(i as usize) {
-            Some(Constant::Class(n)) => self.utf8(*n),
+            Some(Constant::Class { name, .. }) => self.utf8(*name),
             _ => Err(VmError::ClassFormat(format!("{}: constant {i} is not Class", self.name))),
         }
     }
     /// (class name, member name, descriptor) of a Field/Method/InterfaceMethod ref.
     pub fn member_ref(&self, i: u16) -> Result<(&str, &str, &str), VmError> {
         let (c, nat) = match self.constants.get(i as usize) {
-            Some(Constant::FieldRef { class, nat })
-            | Some(Constant::MethodRef { class, nat })
-            | Some(Constant::InterfaceMethodRef { class, nat }) => (*class, *nat),
+            Some(Constant::FieldRef { class, nat, .. })
+            | Some(Constant::MethodRef { class, nat, .. })
+            | Some(Constant::InterfaceMethodRef { class, nat, .. }) => (*class, *nat),
             _ => return Err(VmError::ClassFormat(format!("{}: constant {i} is not a member ref", self.name))),
         };
         let (n, d) = match self.constants.get(nat as usize) {
@@ -164,6 +184,7 @@ pub(crate) struct ClassDef {
     pub interfaces: Vec<Box<str>>,
     pub constants: Vec<Constant>,
     pub strings: Box<str>,
+    pub ref_slots: u16,
     /// (name, descriptor, flags, ConstantValue index)
     #[allow(clippy::type_complexity)]
     pub fields: Vec<(Box<str>, Box<str>, u16, Option<u16>)>,
@@ -194,6 +215,7 @@ impl ClassDef {
             interfaces: cf.interfaces,
             constants: cf.constants,
             strings: cf.strings.into_boxed_str(),
+            ref_slots: cf.ref_slots,
             fields: cf.fields.into_iter().map(|f| (f.name, f.desc, f.flags, f.const_value)).collect(),
             methods,
             alloc: AllocKind::Fields,
@@ -207,9 +229,21 @@ impl Vm {
         let (mut insns, mut handlers, mut switch_entries, mut consts, mut utf8, mut resolved) = (0, 0, 0, 0, 0, 0);
         let (mut methods, mut vt, mut vmap, mut lazy_bytes, mut clinit_insns, mut evicted) = (0, 0, 0, 0, 0, 0);
         let mut biggest: Vec<(usize, String)> = Vec::new();
+        let (mut kinds, mut used) = ([0usize; 5], 0);
         for c in &self.classes {
             consts += c.constants.len();
             resolved += c.resolved.len();
+            for k in c.constants.iter() {
+                let kind = match k {
+                    Constant::Utf8 { .. } => 0,
+                    Constant::NameAndType { .. } => 1,
+                    Constant::Class { .. } | Constant::String { .. } => 2,
+                    Constant::FieldRef { .. } | Constant::MethodRef { .. } | Constant::InterfaceMethodRef { .. } => 3,
+                    _ => 4,
+                };
+                kinds[kind] += 1;
+            }
+            used += c.resolved.iter().filter(|r| !matches!(r, Resolved::None)).count();
             utf8 += c.strings.len();
             methods += c.methods.len();
             vt += c.vtable.len();
@@ -243,7 +277,7 @@ impl Vm {
         ) + &{
             biggest.sort_by_key(|b| std::cmp::Reverse(b.0));
             let top: Vec<String> = biggest.iter().take(8).map(|(n, m)| format!("{m}={n}")).collect();
-            format!(" clinit_insns={clinit_insns} evicted_methods={evicted} biggest: {}", top.join(" "))
+            format!(" kinds(utf8,nat,class/str,member,other)={kinds:?} resolved_used={used} clinit_insns={clinit_insns} evicted_methods={evicted} biggest: {}", top.join(" "))
         }
     }
 
@@ -399,7 +433,7 @@ impl Vm {
         }
 
         let constants: Box<[Constant]> = def.constants.into();
-        let resolved = vec![Resolved::None; constants.len()].into_boxed_slice();
+        let resolved = vec![Resolved::None; def.ref_slots as usize].into_boxed_slice();
         let mut class = Class {
             name: def.name.clone(),
             flags: def.flags,
@@ -425,9 +459,9 @@ impl Vm {
             let v = match class.constants.get(cv as usize) {
                 Some(Constant::Integer(i)) => Value::Int(*i),
                 Some(Constant::Float(f)) => Value::Float(*f),
-                Some(Constant::Long(l)) => Value::Long(l.i64()),
-                Some(Constant::Double(d)) => Value::Double(d.f64()),
-                Some(Constant::String(_)) => {
+                Some(Constant::Long(_)) => Value::Long(classfile::wide_at(&class.constants, cv).unwrap_or(0) as i64),
+                Some(Constant::Double(_)) => Value::Double(f64::from_bits(classfile::wide_at(&class.constants, cv).unwrap_or(0))),
+                Some(Constant::String { .. }) => {
                     self.pending_string_consts.push((id, slot, cv));
                     continue;
                 }
@@ -563,18 +597,18 @@ impl Vm {
     // ---- constant pool resolution ----
 
     pub(crate) fn resolve_class(&mut self, ctx: ClassId, idx: u16) -> Result<ClassId, VmError> {
-        if let Some(Resolved::Class(c)) = self.class(ctx).resolved.get(idx as usize) {
+        if let Some(Resolved::Class(c)) = self.class(ctx).resolved_at(idx) {
             return Ok(*c);
         }
         let name = self.class(ctx).class_ref_name(idx)?.to_owned();
         let c = self.load_class(&name)?;
-        self.class_mut(ctx).resolved[idx as usize] = Resolved::Class(c);
+        *self.class_mut(ctx).resolved_mut(idx) = Resolved::Class(c);
         Ok(c)
     }
 
     /// Returns (declaring class, static slot) for a static field.
     pub(crate) fn resolve_static_field(&mut self, ctx: ClassId, idx: u16) -> Result<(ClassId, u16), VmError> {
-        if let Some(Resolved::StaticField { class, slot }) = self.class(ctx).resolved.get(idx as usize) {
+        if let Some(Resolved::StaticField { class, slot }) = self.class(ctx).resolved_at(idx) {
             return Ok((*class, *slot));
         }
         let (cn, name, desc) = self.class(ctx).member_ref(idx)?;
@@ -583,12 +617,12 @@ impl Vm {
         let (class, slot) = self
             .find_field(c, &name, &desc, true)
             .ok_or_else(|| VmError::Link(format!("no static field {cn}.{name} {desc}")))?;
-        self.class_mut(ctx).resolved[idx as usize] = Resolved::StaticField { class, slot };
+        *self.class_mut(ctx).resolved_mut(idx) = Resolved::StaticField { class, slot };
         Ok((class, slot))
     }
 
     pub(crate) fn resolve_instance_field(&mut self, ctx: ClassId, idx: u16) -> Result<u16, VmError> {
-        if let Some(Resolved::InstanceField { slot }) = self.class(ctx).resolved.get(idx as usize) {
+        if let Some(Resolved::InstanceField { slot }) = self.class(ctx).resolved_at(idx) {
             return Ok(*slot);
         }
         let (cn, name, desc) = self.class(ctx).member_ref(idx)?;
@@ -597,7 +631,7 @@ impl Vm {
         let (_, slot) = self
             .find_field(c, &name, &desc, false)
             .ok_or_else(|| VmError::Link(format!("no field {cn}.{name} {desc}")))?;
-        self.class_mut(ctx).resolved[idx as usize] = Resolved::InstanceField { slot };
+        *self.class_mut(ctx).resolved_mut(idx) = Resolved::InstanceField { slot };
         Ok(slot)
     }
 
@@ -638,7 +672,7 @@ impl Vm {
 
     /// Resolve a method ref for invokestatic / invokespecial.
     pub(crate) fn resolve_method(&mut self, ctx: ClassId, idx: u16) -> Result<MethodId, VmError> {
-        if let Some(Resolved::Method(m)) = self.class(ctx).resolved.get(idx as usize) {
+        if let Some(Resolved::Method(m)) = self.class(ctx).resolved_at(idx) {
             return Ok(*m);
         }
         let (cn, name, desc) = self.class(ctx).member_ref(idx)?;
@@ -649,7 +683,7 @@ impl Vm {
             .find_method_in_hierarchy(c, sel)
             .ok_or_else(|| VmError::Link(format!("no method {}.{name}{desc}", cn.replace('/', "."))))?;
         // Do not replace a virtual resolution of the same constant (see Resolved::Direct).
-        let slot = &mut self.class_mut(ctx).resolved[idx as usize];
+        let slot = self.class_mut(ctx).resolved_mut(idx);
         if matches!(slot, Resolved::None) {
             *slot = Resolved::Method(m);
         }
@@ -658,7 +692,7 @@ impl Vm {
 
     /// Resolve a method ref for invokevirtual / invokeinterface.
     pub(crate) fn resolve_virtual(&mut self, ctx: ClassId, idx: u16) -> Result<Resolved, VmError> {
-        match self.class(ctx).resolved.get(idx as usize) {
+        match self.class(ctx).resolved_at(idx) {
             Some(r @ Resolved::Virtual(..)) | Some(r @ Resolved::BySelector(..)) | Some(r @ Resolved::Direct(_)) => {
                 return Ok(*r)
             }
@@ -685,10 +719,19 @@ impl Vm {
                 }
             }
         };
-        let slot = &mut self.class_mut(ctx).resolved[idx as usize];
+        let slot = self.class_mut(ctx).resolved_mut(idx);
         if matches!(slot, Resolved::None) {
             *slot = r;
         }
         Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn small_tables() {
+        assert_eq!(std::mem::size_of::<super::Resolved>(), 8);
+        assert_eq!(std::mem::size_of::<super::MethodId>(), 6);
     }
 }

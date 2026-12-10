@@ -11,34 +11,26 @@ pub const ACC_NATIVE: u16 = 0x0100;
 pub const ACC_INTERFACE: u16 = 0x0200;
 pub const ACC_ABSTRACT: u16 = 0x0400;
 
-/// A 64-bit constant stored as two words, so `Constant` stays 12 bytes.
-#[derive(Debug, Clone, Copy)]
-pub struct Wide(pub [u32; 2]);
-
-impl Wide {
-    pub fn i64(self) -> i64 {
-        (((self.0[0] as u64) << 32) | self.0[1] as u64) as i64
-    }
-    pub fn f64(self) -> f64 {
-        f64::from_bits(self.i64() as u64)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub enum Constant {
-    /// Slot 0 and the slot after a long/double.
+    /// Slot 0.
     Unusable,
-    /// A string in the class's `strings` blob.
-    Utf8 { off: u32, len: u32 },
+    /// A string in the class's `strings` blob (at most 65535 bytes, like the class file entry).
+    Utf8 { off: u32, len: u16 },
     Integer(i32),
     Float(f32),
-    Long(Wide),
-    Double(Wide),
-    Class(u16),
-    String(u16),
-    FieldRef { class: u16, nat: u16 },
-    MethodRef { class: u16, nat: u16 },
-    InterfaceMethodRef { class: u16, nat: u16 },
+    /// High word of a long/double; the low word is in the next slot (see `wide_at`). Keeps
+    /// `Constant` at 8 bytes.
+    Long(u32),
+    Double(u32),
+    WideLow(u32),
+    // `slot`: index of this constant's entry in the class's resolution table. Only these kinds
+    // are ever resolved, so the table is much smaller than the constant pool.
+    Class { name: u16, slot: u16 },
+    String { utf8: u16, slot: u16 },
+    FieldRef { class: u16, nat: u16, slot: u16 },
+    MethodRef { class: u16, nat: u16, slot: u16 },
+    InterfaceMethodRef { class: u16, nat: u16, slot: u16 },
     NameAndType { name: u16, desc: u16 },
     /// Java 7+ constants; CLDC classes never use them.
     Other,
@@ -78,9 +70,34 @@ pub struct MethodInfo {
 }
 
 /// The text of Utf8 constant `i`.
+/// Bits of the long/double constant at `i`.
+pub fn wide_at(constants: &[Constant], i: u16) -> Option<u64> {
+    let hi = match constants.get(i as usize)? {
+        Constant::Long(h) | Constant::Double(h) => *h,
+        _ => return None,
+    };
+    match constants.get(i as usize + 1)? {
+        Constant::WideLow(l) => Some(((hi as u64) << 32) | *l as u64),
+        _ => None,
+    }
+}
+
+/// Resolution-table index of a constant that can be resolved.
+#[inline]
+pub fn ref_slot(c: &Constant) -> Option<u16> {
+    match *c {
+        Constant::Class { slot, .. }
+        | Constant::String { slot, .. }
+        | Constant::FieldRef { slot, .. }
+        | Constant::MethodRef { slot, .. }
+        | Constant::InterfaceMethodRef { slot, .. } => Some(slot),
+        _ => None,
+    }
+}
+
 pub fn utf8_at<'a>(constants: &[Constant], strings: &'a str, i: u16) -> Option<&'a str> {
     match constants.get(i as usize) {
-        Some(Constant::Utf8 { off, len }) => strings.get(*off as usize..(*off + *len) as usize),
+        Some(Constant::Utf8 { off, len }) => strings.get(*off as usize..*off as usize + *len as usize),
         _ => None,
     }
 }
@@ -90,6 +107,8 @@ pub struct ClassFile {
     pub constants: Vec<Constant>,
     /// All Utf8 constants, concatenated (one allocation instead of one per string).
     pub strings: String,
+    /// Number of resolvable constants (see `ref_slot`).
+    pub ref_slots: u16,
     pub flags: u16,
     pub this_class: Box<str>,
     pub super_class: Option<Box<str>>,
@@ -171,25 +190,39 @@ impl ClassFile {
         let mut constants = Vec::with_capacity(count);
         let mut strings = String::new();
         constants.push(Constant::Unusable);
+        let mut ref_slots: u16 = 0;
+        let mut next_slot = || {
+            ref_slots += 1;
+            ref_slots - 1
+        };
         while constants.len() < count {
             let tag = r.u8()?;
+            let mut low = None;
             let c = match tag {
                 1 => {
                     let len = r.u16()? as usize;
                     let units = decode_mutf8(r.bytes(len)?);
                     let off = strings.len() as u32;
                     strings.extend(char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')));
-                    Constant::Utf8 { off, len: strings.len() as u32 - off }
+                    // Decoded UTF-8 is never longer than the modified UTF-8 input (<= 65535).
+                    Constant::Utf8 { off, len: (strings.len() as u32 - off) as u16 }
                 }
                 3 => Constant::Integer(r.u32()? as i32),
                 4 => Constant::Float(f32::from_bits(r.u32()?)),
-                5 => Constant::Long(Wide([r.u32()?, r.u32()?])),
-                6 => Constant::Double(Wide([r.u32()?, r.u32()?])),
-                7 => Constant::Class(r.u16()?),
-                8 => Constant::String(r.u16()?),
-                9 => Constant::FieldRef { class: r.u16()?, nat: r.u16()? },
-                10 => Constant::MethodRef { class: r.u16()?, nat: r.u16()? },
-                11 => Constant::InterfaceMethodRef { class: r.u16()?, nat: r.u16()? },
+                5 | 6 => {
+                    let hi = r.u32()?;
+                    low = Some(r.u32()?);
+                    if tag == 5 {
+                        Constant::Long(hi)
+                    } else {
+                        Constant::Double(hi)
+                    }
+                }
+                7 => Constant::Class { name: r.u16()?, slot: next_slot() },
+                8 => Constant::String { utf8: r.u16()?, slot: next_slot() },
+                9 => Constant::FieldRef { class: r.u16()?, nat: r.u16()?, slot: next_slot() },
+                10 => Constant::MethodRef { class: r.u16()?, nat: r.u16()?, slot: next_slot() },
+                11 => Constant::InterfaceMethodRef { class: r.u16()?, nat: r.u16()?, slot: next_slot() },
                 12 => Constant::NameAndType { name: r.u16()?, desc: r.u16()? },
                 15 => {
                     r.bytes(3)?;
@@ -205,10 +238,9 @@ impl ClassFile {
                 }
                 _ => return err(&format!("bad constant tag {tag}")),
             };
-            let wide = matches!(c, Constant::Long(_) | Constant::Double(_));
             constants.push(c);
-            if wide {
-                constants.push(Constant::Unusable);
+            if let Some(l) = low {
+                constants.push(Constant::WideLow(l));
             }
         }
 
@@ -221,7 +253,7 @@ impl ClassFile {
         };
         let class_name = |i: u16| -> Result<Box<str>, VmError> {
             match constants.get(i as usize) {
-                Some(Constant::Class(n)) => utf8(*n),
+                Some(Constant::Class { name, .. }) => utf8(*name),
                 _ => err(&format!("constant {i} is not Class")),
             }
         };
@@ -275,7 +307,8 @@ impl ClassFile {
         }
         // Class attributes (SourceFile etc.) are not needed.
 
-        Ok(ClassFile { constants, strings, flags, this_class, super_class, interfaces, fields, methods })
+        Ok(ClassFile {
+            ref_slots, constants, strings, flags, this_class, super_class, interfaces, fields, methods })
     }
 
 }
@@ -332,4 +365,12 @@ pub fn parse_method_desc(desc: &str) -> Result<MethodDesc, VmError> {
     }
     let ret = *b.get(i + 1).ok_or_else(|| VmError::ClassFormat(format!("bad method descriptor {desc}")))?;
     Ok(MethodDesc { params, ret })
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn constant_is_8_bytes() {
+        assert_eq!(std::mem::size_of::<super::Constant>(), 8);
+    }
 }

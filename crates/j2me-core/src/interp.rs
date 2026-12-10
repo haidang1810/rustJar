@@ -212,7 +212,7 @@ impl Vm {
             }
             self.pending_string_consts.swap_remove(i);
             let s = match self.class(c).constants.get(cv as usize) {
-                Some(Constant::String(u)) => self.class(c).utf8(*u).ok().map(|s| s.to_owned()),
+                Some(Constant::String { utf8, .. }) => self.class(c).utf8(*utf8).ok().map(|s| s.to_owned()),
                 _ => None,
             };
             if let Some(s) = s {
@@ -306,7 +306,7 @@ impl Vm {
         let take = |cache: &mut Option<crate::CodeCache>| {
             cache
                 .as_mut()
-                .filter(|(c, _)| *c == m.class)
+                .filter(|(c, _)| *c == { m.class })
                 .and_then(|(_, codes)| codes.iter_mut().find(|x| *x.0 == *mname && *x.1 == *mdesc))
                 .and_then(|x| x.2.take())
         };
@@ -1372,23 +1372,30 @@ impl Vm {
         Ok(())
     }
 
+    fn wide_const(&self, ctx: ClassId, idx: u16) -> JResult<u64> {
+        match crate::classfile::wide_at(&self.class(ctx).constants, idx) {
+            Some(v) => Ok(v),
+            None => bad(format!("bad long/double constant {idx}")),
+        }
+    }
+
     fn load_constant(&mut self, ctx: ClassId, idx: u16) -> JResult<Value> {
-        if let Some(Resolved::String(o)) = self.class(ctx).resolved.get(idx as usize) {
+        if let Some(Resolved::String(o)) = self.class(ctx).resolved_at(idx) {
             return Ok(Value::Ref(Some(*o)));
         }
         let c = self.class(ctx).constants.get(idx as usize).cloned();
         Ok(match c {
             Some(Constant::Integer(i)) => Value::Int(i),
             Some(Constant::Float(f)) => Value::Float(f),
-            Some(Constant::Long(l)) => Value::Long(l.i64()),
-            Some(Constant::Double(d)) => Value::Double(d.f64()),
-            Some(Constant::String(u)) => {
-                let s = self.class(ctx).utf8(u)?.to_owned();
+            Some(Constant::Long(_)) => Value::Long(self.wide_const(ctx, idx)? as i64),
+            Some(Constant::Double(_)) => Value::Double(f64::from_bits(self.wide_const(ctx, idx)?)),
+            Some(Constant::String { utf8, .. }) => {
+                let s = self.class(ctx).utf8(utf8)?.to_owned();
                 let o = self.intern(JStr::from_str(&s));
-                self.class_mut(ctx).resolved[idx as usize] = Resolved::String(o);
+                *self.class_mut(ctx).resolved_mut(idx) = Resolved::String(o);
                 Value::Ref(Some(o))
             }
-            Some(Constant::Class(_)) => {
+            Some(Constant::Class { .. }) => {
                 let c = self.resolve_class(ctx, idx)?;
                 Value::Ref(Some(self.class_object(c)))
             }
