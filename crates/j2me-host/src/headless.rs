@@ -146,6 +146,9 @@ pub fn run(
         h.set_game(&opts.game);
     }
     'run: while now < opts.run_ms {
+        // Work for remote commands (encoding frames for viewers above all) counts toward the CPU
+        // limit like the game itself.
+        let ctl_t0 = std::time::Instant::now();
         if let Some(hub) = ctl {
             for req in hub.poll() {
                 let cmd = req.cmd.clone();
@@ -204,6 +207,7 @@ pub fn run(
                 req.answer(r);
             }
         }
+        busy += ctl_t0.elapsed();
         if let Some(rx) = live {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
