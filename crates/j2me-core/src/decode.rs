@@ -1,6 +1,8 @@
 //! Pre-decoding: bytecode is translated once into a compact internal instruction list.
 //! Branch targets become instruction indices; the original bytecode is dropped afterwards.
 
+use crate::class::{ClassId, Intrinsic, MethodId};
+use crate::heap::FKind;
 use crate::classfile::CodeAttr;
 use crate::value::VmError;
 
@@ -90,6 +92,25 @@ pub enum Insn {
     Load2(u16, u16),
     /// `Load(a); GetField(idx)`
     LoadField(u16, u16),
+    // Quickened forms: the interpreter writes them over the instruction above once it has
+    // been resolved, so later runs skip the constant pool. Same length and position.
+    /// GetField: slot, kind
+    GetFieldQ(u16, FKind),
+    /// LoadField: local, slot, kind (still skips the GetField after it)
+    LoadFieldQ(u16, u16, FKind),
+    /// PutField: slot
+    PutFieldQ(u16),
+    /// GetStatic of an initialized class: declaring class, slot
+    GetStaticQ(ClassId, u16),
+    /// PutStatic of an initialized class: declaring class, slot
+    PutStaticQ(ClassId, u16),
+    /// InvokeVirtual/InvokeInterface through the vtable: slot, argument count with `this`
+    InvokeVirtualQ(u16, u16),
+    /// A call with a fixed target: invokespecial, a final/private virtual method, or a static
+    /// method of an initialized class
+    InvokeQ(MethodId),
+    /// A String method run inline
+    InvokeIntrinsic(Intrinsic),
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +143,8 @@ pub struct Code {
     pub max_locals: u16,
     #[allow(dead_code)] // for a future stack-depth check
     pub max_stack: u16,
-    pub insns: Box<[Insn]>,
+    /// Cells: calls write quickened forms in place (see `Insn::GetFieldQ`).
+    pub insns: Box<[std::cell::Cell<Insn>]>,
     pub handlers: Box<[Handler]>,
     pub switches: Box<[Switch]>,
 }
@@ -410,7 +432,7 @@ pub fn decode(attr: &CodeAttr) -> Result<Code, VmError> {
         last_used: std::cell::Cell::new(0),
         max_locals: attr.max_locals,
         max_stack: attr.max_stack,
-        insns: insns.into(),
+        insns: insns.into_iter().map(std::cell::Cell::new).collect(),
         handlers: handlers.into(),
         switches: switches.into(),
     })

@@ -1,5 +1,6 @@
 //! The interpreter: frames on a shared per-thread value stack, executing pre-decoded instructions.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::class::{ArrayElem, ClassId, InitState, MethodBody, MethodId, Resolved};
@@ -659,7 +660,7 @@ impl Vm {
     fn sample(&mut self, t: &Thread) {
         let Some(f) = t.frames.last() else { return };
         let op = f.code.insns.get(f.pc as usize).map(|i| {
-            let s = format!("{i:?}");
+            let s = format!("{:?}", i.get());
             s.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string()
         });
         if let Some(p) = self.prof.as_mut() {
@@ -785,18 +786,22 @@ impl Vm {
         let mut n = 0u64;
         'frame: loop {
         let fi = t.frames.len() - 1;
-        let (code, base, sp_base, ctx, start_pc) = {
+        let (code, base, sp_base, start_pc) = {
             let f = &t.frames[fi];
-            (f.code.clone(), f.base as usize, f.sp_base as usize, f.method.class, f.pc as usize)
+            (Rc::as_ptr(&f.code), f.base as usize, f.sp_base as usize, f.pc as usize)
         };
-        let insns: &[Insn] = &code.insns;
+        // SAFETY: frame `fi` holds an Rc of this code until it is popped, and nothing below
+        // drops code (no GC, no eviction); after popping or pushing a frame the loop restarts
+        // at 'frame and takes the new top frame's code.
+        let code: &Code = unsafe { &*code };
+        let insns: &[Cell<Insn>] = &code.insns;
         let mut pc = start_pc;
         let v = &mut t.values;
         loop {
             if *budget & 0x3FF == 0 {
                 break;
             }
-            let Some(&insn) = insns.get(pc) else { break };
+            let Some(insn) = insns.get(pc).map(Cell::get) else { break };
             let len = v.len();
             match insn {
                 Insn::Load(i) => {
@@ -945,10 +950,9 @@ impl Vm {
                     v.push(x);
                     pc += 1;
                 }
-                Insn::GetField(idx) | Insn::LoadField(_, idx) => {
-                    let Some(&crate::class::Resolved::InstanceField { slot, kind }) = self.class(ctx).resolved_at(idx) else { break };
+                Insn::GetFieldQ(slot, kind) | Insn::LoadFieldQ(_, slot, kind) => {
                     let (obj, next) = match insn {
-                        Insn::LoadField(a, _) => {
+                        Insn::LoadFieldQ(a, _, _) => {
                             let ia = base + a as usize;
                             if ia >= sp_base {
                                 break;
@@ -968,7 +972,7 @@ impl Vm {
                         _ => None,
                     };
                     let Some(x) = x else { break };
-                    if matches!(insn, Insn::GetField(_)) {
+                    if matches!(insn, Insn::GetFieldQ(..)) {
                         v.truncate(len - 1);
                     }
                     v.push(x);
@@ -1020,12 +1024,8 @@ impl Vm {
                     v[len - 1] = x;
                     pc += 1;
                 }
-                Insn::GetStatic(idx) | Insn::PutStatic(idx) => {
-                    let Some(&crate::class::Resolved::StaticField { class, slot }) = self.class(ctx).resolved_at(idx) else { break };
-                    if self.class(class).init != InitState::Done {
-                        break;
-                    }
-                    if matches!(insn, Insn::GetStatic(_)) {
+                Insn::GetStaticQ(class, slot) | Insn::PutStaticQ(class, slot) => {
+                    if matches!(insn, Insn::GetStaticQ(..)) {
                         let Some(&x) = self.class(class).statics.get(slot as usize) else { break };
                         v.push(x);
                     } else {
@@ -1039,8 +1039,7 @@ impl Vm {
                     }
                     pc += 1;
                 }
-                Insn::PutField(idx) if self.config.watch_fields.is_empty() => {
-                    let Some(&crate::class::Resolved::InstanceField { slot, .. }) = self.class(ctx).resolved_at(idx) else { break };
+                Insn::PutFieldQ(slot) => {
                     if len < sp_base + 2 {
                         break;
                     }
@@ -1100,12 +1099,38 @@ impl Vm {
                     v.truncate(len - 2);
                     pc = if (a == b) == eq { target as usize } else { pc + 1 };
                 }
-                Insn::InvokeVirtual(idx) | Insn::InvokeInterface(idx) | Insn::InvokeSpecial(idx) | Insn::InvokeStatic(idx)
-                    if plain_calls =>
-                {
-                    use crate::class::Resolved;
-                    let target = match (insn, self.class(ctx).resolved_at(idx)) {
-                        (Insn::InvokeVirtual(_) | Insn::InvokeInterface(_), Some(&Resolved::Virtual(slot, nargs))) => {
+                Insn::InvokeIntrinsic(k) => {
+                    use crate::class::Intrinsic;
+                    let x = match k {
+                        Intrinsic::StrLength => {
+                            if len <= sp_base {
+                                break;
+                            }
+                            let Value::Ref(Some(o)) = v[len - 1] else { break };
+                            let ObjKind::Str(js) = &self.heap.get(o).kind else { break };
+                            v.truncate(len - 1);
+                            js.len() as i32
+                        }
+                        Intrinsic::StrCharAt => {
+                            if len < sp_base + 2 {
+                                break;
+                            }
+                            let (Value::Ref(Some(o)), Value::Int(i)) = (v[len - 2], v[len - 1]) else { break };
+                            let ObjKind::Str(js) = &self.heap.get(o).kind else { break };
+                            if i < 0 || i as usize >= js.len() {
+                                break;
+                            }
+                            let c = js.at(i as usize);
+                            v.truncate(len - 2);
+                            c as i32
+                        }
+                    };
+                    v.push(Value::Int(x));
+                    pc += 1;
+                }
+                Insn::InvokeVirtualQ(..) | Insn::InvokeQ(_) if plain_calls => {
+                    let target = match insn {
+                        Insn::InvokeVirtualQ(slot, nargs) => {
                             let Some(&Value::Ref(Some(recv))) = len.checked_sub(nargs as usize).and_then(|i| v.get(i)) else { break };
                             let rc = self.heap.get(recv).class;
                             match self.class(rc).vtable.get(slot as usize) {
@@ -1113,15 +1138,11 @@ impl Vm {
                                 None => break,
                             }
                         }
-                        (Insn::InvokeVirtual(_) | Insn::InvokeInterface(_), Some(&Resolved::Direct(m)))
-                        | (Insn::InvokeSpecial(_), Some(&Resolved::Method(m))) => {
-                            let nargs = self.method(m).n_args as usize;
-                            let Some(&Value::Ref(Some(_))) = len.checked_sub(nargs).and_then(|i| v.get(i)) else { break };
-                            m
-                        }
-                        (Insn::InvokeStatic(_), Some(&Resolved::Method(m))) => {
-                            if self.class(m.class).init != InitState::Done {
-                                break;
+                        Insn::InvokeQ(m) => {
+                            let meth = self.method(m);
+                            if meth.flags & ACC_STATIC == 0 {
+                                let nargs = meth.n_args as usize;
+                                let Some(&Value::Ref(Some(_))) = len.checked_sub(nargs).and_then(|i| v.get(i)) else { break };
                             }
                             m
                         }
@@ -1228,14 +1249,21 @@ impl Vm {
     #[inline(always)]
     fn step(&mut self, t: &mut Thread) -> JResult<()> {
         let fi = t.frames.len() - 1;
-        let (insn, ctx) = {
+        let (insn, ctx, at) = {
             let f = &mut t.frames[fi];
-            let Some(&insn) = f.code.insns.get(f.pc as usize) else {
+            let at = f.pc as usize;
+            let Some(insn) = f.code.insns.get(at).map(Cell::get) else {
                 return bad("fell off the end of the code");
             };
             f.pc += 1;
-            (insn, f.method.class)
+            (insn, f.method.class, at)
         };
+        // Replace the instruction being run by its resolved form.
+        macro_rules! quicken {
+            ($q:expr) => {{
+                t.frames[fi].code.insns[at].set($q);
+            }};
+        }
         macro_rules! jump {
             ($target:expr) => {{
                 t.frames[fi].pc = $target;
@@ -1287,6 +1315,9 @@ impl Vm {
                 // Point past the GetField first: an exception must be raised "at" it.
                 t.frames[fi].pc += 1;
                 let (slot, kind) = self.resolve_instance_field(ctx, idx)?;
+                if let Ok(q) = u16::try_from(slot) {
+                    quicken!(Insn::LoadFieldQ(a, q, kind));
+                }
                 let o = null_check!(t.values[ia].as_ref()?);
                 match &self.heap.get(o).kind {
                     ObjKind::Fields(f) => match crate::heap::read_field(f, slot, kind) {
@@ -1681,6 +1712,9 @@ impl Vm {
                     t.frames[fi].pc -= 1;
                     return Ok(());
                 }
+                if self.class(c).init == InitState::Done {
+                    quicken!(Insn::GetStaticQ(c, slot));
+                }
                 let v = self.class(c).statics[slot as usize];
                 t.push(v);
             }
@@ -1690,11 +1724,17 @@ impl Vm {
                     t.frames[fi].pc -= 1;
                     return Ok(());
                 }
+                if self.class(c).init == InitState::Done {
+                    quicken!(Insn::PutStaticQ(c, slot));
+                }
                 let v = t.pop()?;
                 self.class_mut(c).statics[slot as usize] = v;
             }
             Insn::GetField(idx) => {
                 let (slot, kind) = self.resolve_instance_field(ctx, idx)?;
+                if let Ok(q) = u16::try_from(slot) {
+                    quicken!(Insn::GetFieldQ(q, kind));
+                }
                 let o = null_check!(t.pop_r()?);
                 match &self.heap.get(o).kind {
                     ObjKind::Fields(f) => match crate::heap::read_field(f, slot, kind) {
@@ -1706,6 +1746,9 @@ impl Vm {
             }
             Insn::PutField(idx) => {
                 let (slot, _) = self.resolve_instance_field(ctx, idx)?;
+                if let (Ok(q), true) = (u16::try_from(slot), self.config.watch_fields.is_empty()) {
+                    quicken!(Insn::PutFieldQ(q));
+                }
                 let v = t.pop()?;
                 let o = null_check!(t.pop_r()?);
                 if !self.config.watch_fields.is_empty() {
@@ -1721,6 +1764,12 @@ impl Vm {
             }
             Insn::InvokeVirtual(idx) | Insn::InvokeInterface(idx) => {
                 let r = self.resolve_virtual(ctx, idx)?;
+                match r {
+                    Resolved::Direct(m) => quicken!(Insn::InvokeQ(m)),
+                    Resolved::Virtual(slot, n) => quicken!(Insn::InvokeVirtualQ(slot, n)),
+                    Resolved::Intrinsic(k) => quicken!(Insn::InvokeIntrinsic(k)),
+                    _ => {}
+                }
                 let m = match r {
                     Resolved::Direct(m) => {
                         let n = self.method(m).n_args as usize;
@@ -1746,35 +1795,14 @@ impl Vm {
                             }
                         }
                     }
-                    Resolved::Intrinsic(k) => {
-                        match k {
-                            crate::class::Intrinsic::StrLength => {
-                                let s = null_check!(t.pop_r()?);
-                                let n = match &self.heap.get(s).kind {
-                                    ObjKind::Str(js) => js.len(),
-                                    _ => return bad("String.length on a non-string"),
-                                };
-                                t.push(Value::Int(n as i32));
-                            }
-                            crate::class::Intrinsic::StrCharAt => {
-                                let i = t.pop_i()?;
-                                let s = null_check!(t.pop_r()?);
-                                let c = match &self.heap.get(s).kind {
-                                    ObjKind::Str(js) if i >= 0 && (i as usize) < js.len() => js.at(i as usize),
-                                    ObjKind::Str(_) => return Err(crate::natives::string::sioobe(self, i)),
-                                    _ => return bad("String.charAt on a non-string"),
-                                };
-                                t.push(Value::Int(c as i32));
-                            }
-                        }
-                        return Ok(());
-                    }
+                    Resolved::Intrinsic(k) => return self.intrinsic(t, k),
                     _ => return bad("bad virtual resolution"),
                 };
                 self.invoke(t, m)?;
             }
             Insn::InvokeSpecial(idx) => {
                 let m = self.resolve_method(ctx, idx)?;
+                quicken!(Insn::InvokeQ(m));
                 let n = self.method(m).n_args as usize;
                 null_check!(t.peek(n - 1)?.as_ref()?);
                 self.invoke(t, m)?;
@@ -1784,6 +1812,9 @@ impl Vm {
                 if !self.ensure_init(t, m.class)? {
                     t.frames[fi].pc -= 1;
                     return Ok(());
+                }
+                if self.class(m.class).init == InitState::Done {
+                    quicken!(Insn::InvokeQ(m));
                 }
                 self.invoke(t, m)?;
             }
@@ -1871,6 +1902,56 @@ impl Vm {
                 };
                 t.push(Value::Int(r));
             }
+            Insn::GetFieldQ(slot, kind) => {
+                let o = null_check!(t.pop_r()?);
+                let v = self.field_value(o, slot, kind)?;
+                t.push(v);
+            }
+            Insn::LoadFieldQ(a, slot, kind) => {
+                let ia = local_index!(a);
+                // Point past the GetField first: an exception must be raised "at" it.
+                t.frames[fi].pc += 1;
+                let o = null_check!(t.values[ia].as_ref()?);
+                let v = self.field_value(o, slot, kind)?;
+                t.push(v);
+            }
+            Insn::PutFieldQ(slot) => {
+                let v = t.pop()?;
+                let o = null_check!(t.pop_r()?);
+                let ok = match &mut self.heap.get_mut(o).kind {
+                    ObjKind::Fields(f) => crate::heap::write_field(f, slot as usize, v),
+                    _ => false,
+                };
+                if !ok {
+                    return bad("putfield on an object without that field");
+                }
+            }
+            Insn::GetStaticQ(c, slot) => {
+                let v = self.class(c).statics[slot as usize];
+                t.push(v);
+            }
+            Insn::PutStaticQ(c, slot) => {
+                let v = t.pop()?;
+                self.class_mut(c).statics[slot as usize] = v;
+            }
+            Insn::InvokeVirtualQ(slot, n) => {
+                let recv = null_check!(t.peek(n as usize - 1)?.as_ref()?);
+                let rc = self.heap.get(recv).class;
+                let m = match self.class(rc).vtable.get(slot as usize) {
+                    Some(&m) => m,
+                    None => return bad("vtable slot out of range"),
+                };
+                self.invoke(t, m)?;
+            }
+            Insn::InvokeQ(m) => {
+                let meth = self.method(m);
+                if meth.flags & ACC_STATIC == 0 {
+                    let n = meth.n_args as usize;
+                    null_check!(t.peek(n - 1)?.as_ref()?);
+                }
+                self.invoke(t, m)?;
+            }
+            Insn::InvokeIntrinsic(k) => self.intrinsic(t, k)?,
             Insn::MonitorEnter => {
                 let o = null_check!(t.pop_r()?);
                 self.monitor_enter(t, o)?;
@@ -1878,6 +1959,43 @@ impl Vm {
             Insn::MonitorExit => {
                 let o = null_check!(t.pop_r()?);
                 self.monitor_exit(t, o)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Value of an instance field (slot and kind resolved).
+    #[inline(always)]
+    fn field_value(&self, o: ObjId, slot: u16, kind: crate::heap::FKind) -> JResult<Value> {
+        match &self.heap.get(o).kind {
+            ObjKind::Fields(f) => match crate::heap::read_field(f, slot as usize, kind) {
+                Some(v) => Ok(v),
+                None => bad("getfield on an object without that field"),
+            },
+            _ => bad("getfield on an object without that field"),
+        }
+    }
+
+    /// Run a String method inline (see `Intrinsic`).
+    fn intrinsic(&mut self, t: &mut Thread, k: crate::class::Intrinsic) -> JResult<()> {
+        match k {
+            crate::class::Intrinsic::StrLength => {
+                let Some(s) = t.pop_r()? else { return Err(self.npe()) };
+                let n = match &self.heap.get(s).kind {
+                    ObjKind::Str(js) => js.len(),
+                    _ => return bad("String.length on a non-string"),
+                };
+                t.push(Value::Int(n as i32));
+            }
+            crate::class::Intrinsic::StrCharAt => {
+                let i = t.pop_i()?;
+                let Some(s) = t.pop_r()? else { return Err(self.npe()) };
+                let c = match &self.heap.get(s).kind {
+                    ObjKind::Str(js) if i >= 0 && (i as usize) < js.len() => js.at(i as usize),
+                    ObjKind::Str(_) => return Err(crate::natives::string::sioobe(self, i)),
+                    _ => return bad("String.charAt on a non-string"),
+                };
+                t.push(Value::Int(c as i32));
             }
         }
         Ok(())
