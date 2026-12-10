@@ -59,10 +59,78 @@ impl JStr {
     }
 }
 
+/// Type of an instance field slot. Fields are stored as raw 32-bit words, like in a JVM:
+/// long/double take two slots (low word first, then `Hi`), references are `ObjId::raw` or 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FKind {
+    Int,
+    Float,
+    Long,
+    Double,
+    Ref,
+    /// Second word of a long/double.
+    Hi,
+}
+
+impl FKind {
+    pub fn of_desc(desc: &str) -> FKind {
+        match desc.as_bytes().first() {
+            Some(b'J') => FKind::Long,
+            Some(b'D') => FKind::Double,
+            Some(b'F') => FKind::Float,
+            Some(b'L') | Some(b'[') => FKind::Ref,
+            _ => FKind::Int,
+        }
+    }
+    pub fn words(self) -> usize {
+        match self {
+            FKind::Long | FKind::Double => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Read field `slot` of type `k`.
+#[inline]
+pub fn read_field(f: &[u32], slot: usize, k: FKind) -> Option<Value> {
+    let w = *f.get(slot)?;
+    Some(match k {
+        FKind::Int | FKind::Hi => Value::Int(w as i32),
+        FKind::Float => Value::Float(f32::from_bits(w)),
+        FKind::Ref => Value::Ref(std::num::NonZeroU32::new(w).map(ObjId)),
+        FKind::Long => Value::Long((((*f.get(slot + 1)? as u64) << 32) | w as u64) as i64),
+        FKind::Double => Value::Double(f64::from_bits(((*f.get(slot + 1)? as u64) << 32) | w as u64)),
+    })
+}
+
+/// Write `v` into field `slot` (the value's own type decides the layout). False if out of range.
+#[inline]
+pub fn write_field(f: &mut [u32], slot: usize, v: Value) -> bool {
+    let (lo, hi) = match v {
+        Value::Int(i) => (i as u32, None),
+        Value::Float(x) => (x.to_bits(), None),
+        Value::Ref(r) => (r.map_or(0, |o| o.raw()), None),
+        Value::Long(l) => (l as u32, Some((l as u64 >> 32) as u32)),
+        Value::Double(d) => (d.to_bits() as u32, Some((d.to_bits() >> 32) as u32)),
+        Value::Top | Value::RetAddr(_) => (0, None),
+    };
+    let need = slot + 1 + hi.is_some() as usize;
+    if need > f.len() {
+        return false;
+    }
+    f[slot] = lo;
+    if let Some(h) = hi {
+        f[slot + 1] = h;
+    }
+    true
+}
+
 #[derive(Debug)]
 pub enum ObjKind {
-    /// Ordinary instance: field slots (superclass fields first).
-    Fields(Box<[Value]>),
+    /// Ordinary instance: field words (superclass fields first), typed by the class's
+    /// `slot_kinds`.
+    Fields(Box<[u32]>),
     Str(JStr),
     StrBuf(Vec<u16>),
     /// java.lang.Class object for a loaded class.
@@ -96,7 +164,7 @@ pub struct Heap {
 
 pub fn kind_size(k: &ObjKind) -> usize {
     16 + match k {
-        ObjKind::Fields(f) => f.len() * std::mem::size_of::<Value>(),
+        ObjKind::Fields(f) => f.len() * 4,
         ObjKind::Str(JStr::Latin1(b)) => b.len(),
         ObjKind::Str(JStr::Utf16(u)) => u.len() * 2,
         ObjKind::StrBuf(v) => v.capacity() * 2,
@@ -150,13 +218,18 @@ impl Heap {
         self.objs.len()
     }
 
-    /// Push the references held by object `id` onto `out`.
-    pub fn children(&self, id: ObjId, out: &mut Vec<ObjId>) {
-        match &self.get(id).kind {
-            ObjKind::Fields(f) => out.extend(f.iter().filter_map(|v| match v {
-                Value::Ref(Some(r)) => Some(*r),
-                _ => None,
-            })),
+    /// Push the references held by object `id` onto `out`. `ref_slots(class)` lists the
+    /// reference fields of an instance.
+    pub fn children<'a>(&self, id: ObjId, out: &mut Vec<ObjId>, ref_slots: impl Fn(ClassId) -> &'a [u16]) {
+        let o = self.get(id);
+        match &o.kind {
+            ObjKind::Fields(f) => {
+                for &s in ref_slots(o.class) {
+                    if let Some(r) = f.get(s as usize).and_then(|&w| std::num::NonZeroU32::new(w)) {
+                        out.push(ObjId(r));
+                    }
+                }
+            }
             ObjKind::ArrRef(a) => out.extend(a.iter().flatten().copied()),
             _ => {}
         }

@@ -125,12 +125,8 @@ impl Vm {
         let obj = self.alloc_instance(c);
         if let Some(m) = msg {
             let s = self.new_string(m);
-            if let ObjKind::Fields(f) = &mut self.heap.get_mut(obj).kind {
-                // Throwable.message is slot 0 (Object has no fields).
-                if let Some(slot) = f.get_mut(0) {
-                    *slot = Value::Ref(Some(s));
-                }
-            }
+            // Throwable.message is slot 0 (Object has no fields).
+            self.set_field(obj, 0, Value::Ref(Some(s)));
         }
         Ok(obj)
     }
@@ -142,7 +138,7 @@ impl Vm {
     pub(crate) fn alloc_instance(&mut self, c: ClassId) -> ObjId {
         let cl = self.class(c);
         let kind = match cl.alloc {
-            crate::class::AllocKind::Fields => ObjKind::Fields(cl.instance_template.to_vec().into_boxed_slice()),
+            crate::class::AllocKind::Fields => ObjKind::Fields(vec![0u32; cl.n_instance_slots as usize].into_boxed_slice()),
             crate::class::AllocKind::Str => ObjKind::Str(JStr::Latin1(Box::new([]))),
             crate::class::AllocKind::StrBuf => ObjKind::StrBuf(Vec::new()),
         };
@@ -606,8 +602,8 @@ impl Vm {
     fn trace_throw(&mut self, t: &Thread, ex: ObjId) {
         let name = self.class(self.heap.get(ex).class).name.replace('/', ".");
         let msg = match &self.heap.get(ex).kind {
-            ObjKind::Fields(f) => match f.first() {
-                Some(Value::Ref(Some(m))) => match &self.heap.get(*m).kind {
+            ObjKind::Fields(_) => match self.get_field(ex, 0) {
+                Value::Ref(Some(m)) => match &self.heap.get(m).kind {
                     ObjKind::Str(s) => format!(": {}", s.to_string_lossy()),
                     _ => String::new(),
                 },
@@ -807,10 +803,13 @@ impl Vm {
                 let ia = local_index!(a);
                 // Point past the GetField first: an exception must be raised "at" it.
                 t.frames[fi].pc += 1;
-                let slot = self.resolve_instance_field(ctx, idx)? as usize;
+                let (slot, kind) = self.resolve_instance_field(ctx, idx)?;
                 let o = null_check!(t.values[ia].as_ref()?);
                 match &self.heap.get(o).kind {
-                    ObjKind::Fields(f) if slot < f.len() => t.push(f[slot]),
+                    ObjKind::Fields(f) => match crate::heap::read_field(f, slot, kind) {
+                        Some(v) => t.push(v),
+                        None => return bad("getfield on an object without that field"),
+                    },
                     _ => return bad("getfield on an object without that field"),
                 }
             }
@@ -1212,23 +1211,29 @@ impl Vm {
                 self.class_mut(c).statics[slot as usize] = v;
             }
             Insn::GetField(idx) => {
-                let slot = self.resolve_instance_field(ctx, idx)? as usize;
+                let (slot, kind) = self.resolve_instance_field(ctx, idx)?;
                 let o = null_check!(t.pop_r()?);
                 match &self.heap.get(o).kind {
-                    ObjKind::Fields(f) if slot < f.len() => t.push(f[slot]),
+                    ObjKind::Fields(f) => match crate::heap::read_field(f, slot, kind) {
+                        Some(v) => t.push(v),
+                        None => return bad("getfield on an object without that field"),
+                    },
                     _ => return bad("getfield on an object without that field"),
                 }
             }
             Insn::PutField(idx) => {
-                let slot = self.resolve_instance_field(ctx, idx)? as usize;
+                let (slot, _) = self.resolve_instance_field(ctx, idx)?;
                 let v = t.pop()?;
                 let o = null_check!(t.pop_r()?);
                 if !self.config.watch_fields.is_empty() {
                     self.watch_putfield(t, ctx, idx, o, slot, v);
                 }
-                match &mut self.heap.get_mut(o).kind {
-                    ObjKind::Fields(f) if slot < f.len() => f[slot] = v,
-                    _ => return bad("putfield on an object without that field"),
+                let ok = match &mut self.heap.get_mut(o).kind {
+                    ObjKind::Fields(f) => crate::heap::write_field(f, slot, v),
+                    _ => false,
+                };
+                if !ok {
+                    return bad("putfield on an object without that field");
                 }
             }
             Insn::InvokeVirtual(idx) | Insn::InvokeInterface(idx) => {

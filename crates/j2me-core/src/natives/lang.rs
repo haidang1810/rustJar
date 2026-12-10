@@ -254,9 +254,7 @@ fn system_clinit(vm: &mut Vm, _: &mut Thread, _: &[Value]) -> R {
     let sys = vm.load_class("java/lang/System")?;
     for (slot, fd) in [(0usize, 1), (1, 2)] {
         let o = vm.alloc_instance(ps);
-        if let ObjKind::Fields(f) = &mut vm.heap.get_mut(o).kind {
-            f[0] = Value::Int(fd);
-        }
+        vm.set_field(o, 0, Value::Int(fd));
         vm.class_mut(sys).statics[slot] = Value::Ref(Some(o));
     }
     Ok(None)
@@ -413,10 +411,7 @@ print_fns! {
 
 fn print_to(vm: &mut Vm, stream: Value, text: &str, newline: bool) -> R {
     let o = stream.as_ref()?.expect("this");
-    let fd = match &vm.heap.get(o).kind {
-        ObjKind::Fields(f) => f.first().and_then(|v| v.as_int().ok()).unwrap_or(1),
-        _ => 1,
-    };
+    let fd = vm.get_field(o, 0).as_int().unwrap_or(1);
     let buf = if fd == 2 { &mut vm.err_buf } else { &mut vm.out_buf };
     buf.push_str(text);
     if newline {
@@ -554,16 +549,14 @@ static INTEGER: NClass = NClass {
 fn integer_field(vm: &Vm, v: Value) -> JResult<i32> {
     let o = v.as_ref()?.expect("this");
     match &vm.heap.get(o).kind {
-        ObjKind::Fields(f) => f[0].as_int(),
+        ObjKind::Fields(_) => vm.get_field(o, 0).as_int(),
         _ => bad("not an Integer"),
     }
 }
 
 fn integer_init(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let o = a[0].as_ref()?.expect("this");
-    if let ObjKind::Fields(f) = &mut vm.heap.get_mut(o).kind {
-        f[0] = a[1];
-    }
+    vm.set_field(o, 0, a[1]);
     Ok(None)
 }
 
@@ -651,9 +644,7 @@ fn integer_value_of(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let v = parse_int(vm, a[0], 10)?;
     let c = vm.load_class("java/lang/Integer")?;
     let o = vm.alloc_instance(c);
-    if let ObjKind::Fields(f) = &mut vm.heap.get_mut(o).kind {
-        f[0] = Value::Int(v);
-    }
+    vm.set_field(o, 0, Value::Int(v));
     Ok(Some(Value::Ref(Some(o))))
 }
 
@@ -701,24 +692,20 @@ static ARRAY_INDEX_OOB: NClass = NClass {
 fn aioobe_init_index(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let o = a[0].as_ref()?.expect("this");
     let msg = vm.new_string(&format!("Array index out of range: {}", a[1].as_int()?));
-    if let ObjKind::Fields(f) = &mut vm.heap.get_mut(o).kind {
-        f[0] = Value::Ref(Some(msg));
-    }
+    vm.set_field(o, 0, Value::Ref(Some(msg)));
     Ok(None)
 }
 
 fn throwable_init_msg(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let o = a[0].as_ref()?.expect("this");
-    if let ObjKind::Fields(f) = &mut vm.heap.get_mut(o).kind {
-        f[0] = a[1];
-    }
+    vm.set_field(o, 0, a[1]);
     Ok(None)
 }
 
 fn throwable_get_message(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let o = a[0].as_ref()?.expect("this");
     match &vm.heap.get(o).kind {
-        ObjKind::Fields(f) => Ok(Some(f[0])),
+        ObjKind::Fields(_) => Ok(Some(vm.get_field(o, 0))),
         _ => bad("not a Throwable"),
     }
 }
@@ -727,7 +714,7 @@ fn throwable_to_string(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let o = a[0].as_ref()?.expect("this");
     let name = vm.class(vm.heap.get(o).class).name.replace('/', ".");
     let msg = match &vm.heap.get(o).kind {
-        ObjKind::Fields(f) => f[0].as_ref()?,
+        ObjKind::Fields(_) => vm.get_field(o, 0).as_ref()?,
         _ => None,
     };
     let s = match msg {
@@ -796,9 +783,7 @@ fn integer_value_of_int(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let v = a[0].as_int()?;
     let c = vm.load_class("java/lang/Integer")?;
     let o = vm.alloc_instance(c);
-    if let ObjKind::Fields(f) = &mut vm.heap.get_mut(o).kind {
-        f[0] = Value::Int(v);
-    }
+    vm.set_field(o, 0, Value::Int(v));
     Ok(Some(Value::Ref(Some(o))))
 }
 
@@ -902,7 +887,7 @@ fn unbox_value(vm: &mut Vm, v: Value, desc: u8) -> JResult<Value> {
     let c = vm.heap.get(o).class;
     let slot = vm.instance_field_slot(c, "value").unwrap_or(0);
     let raw = match &vm.heap.get(o).kind {
-        ObjKind::Fields(f) => f.get(slot).copied().unwrap_or(Value::Int(0)),
+        ObjKind::Fields(_) => vm.get_field(o, slot),
         _ => return Err(vm.throw("java/lang/IllegalArgumentException", Some("argument type mismatch"))),
     };
     Ok(match (desc, raw) {
@@ -988,7 +973,7 @@ pub(super) fn field_get(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
     } else {
         let Some(o) = a[4].as_ref()? else { return Err(vm.npe()) };
         match &vm.heap.get(o).kind {
-            ObjKind::Fields(f) => f.get(slot).copied().unwrap_or(Value::NULL),
+            ObjKind::Fields(_) => vm.get_field(o, slot),
             _ => return bad("field of a non-object"),
         }
     };

@@ -109,6 +109,13 @@ fn library_matches_real_jvm() {
 }
 
 #[test]
+fn fields_match_real_jvm() {
+    let out = run("Fields");
+    assert_matches_jvm("Fields", &out);
+    assert_eq!(out.err, "");
+}
+
+#[test]
 fn gc_keeps_heap_small() {
     // 20000 iterations allocate about 90 MB in total; the live set is tiny.
     let config = VmConfig { gc_min_bytes: 1 << 20, ..VmConfig::default() };
@@ -122,7 +129,7 @@ fn gc_keeps_heap_small() {
 #[test]
 fn all_programs_survive_constant_gc() {
     // Collect after every few KB so the GC runs at many different points of each program.
-    for main in ["Basics", "Threads", "Library", "GcStress"] {
+    for main in ["Basics", "Threads", "Library", "GcStress", "Fields"] {
         // Also drop all decoded code not on a stack after every slice, so methods are re-read from
         // their class files over and over.
         let config = VmConfig {

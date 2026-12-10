@@ -61,7 +61,8 @@ impl Vm {
                 continue;
             }
             marks[w] |= b;
-            self.heap.children(o, &mut stack);
+            let classes = &self.classes;
+            self.heap.children(o, &mut stack, |c| &classes[c.0 as usize].ref_slots);
         }
 
         self.heap.sweep(&marks);

@@ -7,6 +7,7 @@ use crate::classfile::{self, ClassFile, CodeAttr, Constant, ACC_ABSTRACT, ACC_IN
 use crate::decode::{self, Code};
 use crate::natives::{self, NativeFn};
 use crate::value::{ObjId, Value, VmError};
+use crate::heap::FKind;
 use crate::Vm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,7 +85,7 @@ pub enum Resolved {
     None,
     Class(ClassId),
     StaticField { class: ClassId, slot: u16 },
-    InstanceField { slot: u16 },
+    InstanceField { slot: u16, kind: FKind },
     /// invokestatic / invokespecial target
     Method(MethodId),
     /// invokevirtual of a private method: called without dispatch. Kept apart from `Method`
@@ -109,9 +110,12 @@ pub struct Class {
     pub resolved: Box<[Resolved]>,
     pub methods: Vec<Method>,
     pub fields: Vec<Field>,
+    /// Instance size in 32-bit words.
     pub n_instance_slots: u16,
-    /// Initial value of each instance slot (typed zeroes).
-    pub instance_template: Rc<[Value]>,
+    /// Type of each instance word (inherited prefix first).
+    pub slot_kinds: Rc<[FKind]>,
+    /// Instance words that hold references (for the GC).
+    pub ref_slots: Box<[u16]>,
     pub statics: Vec<Value>,
     pub vtable: Vec<MethodId>,
     pub vtable_map: crate::FxMap<SelectorId, u16>,
@@ -378,7 +382,7 @@ impl Vm {
         let (mut n_slots, mut template, mut alloc) = match super_class {
             Some(s) => {
                 let sc = self.class(s);
-                (sc.n_instance_slots, sc.instance_template.to_vec(), sc.alloc)
+                (sc.n_instance_slots, sc.slot_kinds.to_vec(), sc.alloc)
             }
             None => (0, Vec::new(), AllocKind::Fields),
         };
@@ -398,8 +402,12 @@ impl Vm {
                 }
             } else {
                 slot = n_slots;
-                n_slots += 1;
-                template.push(Value::default_for(&desc));
+                let k = FKind::of_desc(&desc);
+                n_slots += k.words() as u16;
+                template.push(k);
+                if k.words() == 2 {
+                    template.push(FKind::Hi);
+                }
             }
             fields.push(Field { name, desc, flags, slot });
         }
@@ -445,7 +453,8 @@ impl Vm {
             methods,
             fields,
             n_instance_slots: n_slots,
-            instance_template: template.into(),
+            ref_slots: template.iter().enumerate().filter(|(_, k)| **k == FKind::Ref).map(|(i, _)| i as u16).collect(),
+            slot_kinds: template.into(),
             statics,
             vtable,
             vtable_map,
@@ -501,7 +510,8 @@ impl Vm {
             methods: Vec::new(),
             fields: Vec::new(),
             n_instance_slots: 0,
-            instance_template: Rc::from(Vec::new()),
+            slot_kinds: Rc::from(Vec::new()),
+            ref_slots: Box::new([]),
             statics: Vec::new(),
             vtable: oc.vtable.clone(),
             vtable_map: oc.vtable_map.clone(),
@@ -621,18 +631,43 @@ impl Vm {
         Ok((class, slot))
     }
 
-    pub(crate) fn resolve_instance_field(&mut self, ctx: ClassId, idx: u16) -> Result<u16, VmError> {
-        if let Some(Resolved::InstanceField { slot }) = self.class(ctx).resolved_at(idx) {
-            return Ok(*slot);
+    /// Word index and type of an instance field.
+    #[inline]
+    pub(crate) fn resolve_instance_field(&mut self, ctx: ClassId, idx: u16) -> Result<(usize, FKind), VmError> {
+        if let Some(Resolved::InstanceField { slot, kind }) = self.class(ctx).resolved_at(idx) {
+            return Ok((*slot as usize, *kind));
         }
+        self.resolve_instance_field_slow(ctx, idx)
+    }
+
+    #[cold]
+    fn resolve_instance_field_slow(&mut self, ctx: ClassId, idx: u16) -> Result<(usize, FKind), VmError> {
         let (cn, name, desc) = self.class(ctx).member_ref(idx)?;
         let (cn, name, desc) = (cn.to_owned(), name.to_owned(), desc.to_owned());
         let c = self.load_class(&cn)?;
         let (_, slot) = self
             .find_field(c, &name, &desc, false)
             .ok_or_else(|| VmError::Link(format!("no field {cn}.{name} {desc}")))?;
-        *self.class_mut(ctx).resolved_mut(idx) = Resolved::InstanceField { slot };
-        Ok(slot)
+        let kind = FKind::of_desc(&desc);
+        *self.class_mut(ctx).resolved_mut(idx) = Resolved::InstanceField { slot, kind };
+        Ok((slot as usize, kind))
+    }
+
+    /// Instance field word `slot` of `o`, typed by its class (natives and debugging tools).
+    pub(crate) fn get_field(&self, o: ObjId, slot: usize) -> Value {
+        let obj = self.heap.get(o);
+        let k = self.class(obj.class).slot_kinds.get(slot).copied().unwrap_or(FKind::Int);
+        match &obj.kind {
+            crate::heap::ObjKind::Fields(f) => crate::heap::read_field(f, slot, k).unwrap_or(Value::Int(0)),
+            _ => Value::Int(0),
+        }
+    }
+
+    /// Store into instance field word `slot` of `o` (ignored if `o` has no such field).
+    pub(crate) fn set_field(&mut self, o: ObjId, slot: usize, v: Value) {
+        if let crate::heap::ObjKind::Fields(f) = &mut self.heap.get_mut(o).kind {
+            crate::heap::write_field(f, slot, v);
+        }
     }
 
     /// Slot of the instance field `name` declared by `c` or a superclass (natives use this to reach

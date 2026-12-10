@@ -114,9 +114,7 @@ fn thread_current(vm: &mut Vm, t: &mut Thread, _: &[Value]) -> R {
     let name = vm.new_string("main");
     let set = |vm: &mut Vm, field: &str, v: Value| {
         if let Some(slot) = vm.instance_field_slot(c, field) {
-            if let ObjKind::Fields(f) = &mut vm.heap.get_mut(o).kind {
-                f[slot] = v;
-            }
+            vm.set_field(o, slot, v);
         }
     };
     set(vm, "name", Value::Ref(Some(name)));
