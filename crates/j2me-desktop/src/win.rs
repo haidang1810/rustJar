@@ -562,6 +562,10 @@ unsafe fn build_menu(s: &State) -> isize {
     item(file, MF_STRING | loaded, ID_SAVE_STATE, "&Lưu trạng thái");
     let states = CreatePopupMenu();
     let saved = if s.game_loaded { list_states(&s.game) } else { Vec::new() };
+    if s.game_loaded {
+        item(states, MF_GRAYED, 0, &format!("Bản lưu của: {}", s.title.replace('&', "&&")));
+        item(states, MF_SEPARATOR, 0, "");
+    }
     if saved.is_empty() {
         item(states, MF_GRAYED, 0, "(chưa có bản lưu)");
     }
