@@ -7,6 +7,8 @@
 
 mod audio;
 mod platform;
+mod settings;
+mod state;
 #[cfg(windows)]
 mod win;
 
@@ -114,7 +116,7 @@ impl Host for ConsoleHost {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: j2me-emu [options] <game.jar>
+        "usage: j2me-emu [options] [game.jar]   (no jar: open the window and pick one)
 options: --size WxH        screen size (default 240x320)
          --scale N         window zoom (default: largest that fits)
          --midlet <class>  MIDlet class (default: MIDlet-1 of the manifest)
@@ -137,8 +139,13 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
-/// `j2me-emu [options] game.jar`
-fn run_midlet(args: &[String]) {
+/// VM settings shared by every run, with the debugging switches from the environment.
+fn base_config() -> VmConfig {
+    let list = |var: &str| -> Vec<String> {
+        std::env::var(var)
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    };
     let mut config = VmConfig {
         epoch_ms: epoch_ms(),
         profile: std::env::var_os("J2ME_PROFILE").is_some(),
@@ -146,15 +153,24 @@ fn run_midlet(args: &[String]) {
         gc_min_bytes: std::env::var("J2ME_GC_MIN_KB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(1 << 20, |k| k << 10),
         gc_growth_div: std::env::var("J2ME_GC_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
         code_evict_secs: if std::env::var_os("J2ME_NO_EVICT").is_some() { None } else { Some(30) },
-        watch_fields: std::env::var("J2ME_WATCH")
-            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default(),
-        log_calls: std::env::var("J2ME_LOGCALL")
-            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default(),
+        watch_fields: list("J2ME_WATCH"),
+        log_calls: list("J2ME_LOGCALL"),
         ..VmConfig::default()
     };
+    if std::env::var_os("J2ME_DEBUG_TEXT").is_some() {
+        config.properties.push(("j2me.debug.text".into(), "1".into()));
+    }
+    config
+}
+
+fn game_name(path: &std::path::Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("game").to_string()
+}
+
+/// `j2me-emu [options] [game.jar]`
+fn run_midlet(args: &[String]) {
     let (mut jar, mut midlet, mut shot, mut run_ms, mut every) = (None, None, None, 5000u64, 0u64);
+    let mut size: Option<(u32, u32)> = None;
     let mut scale = None;
     let mut real_saves = false;
     let mut realtime = false;
@@ -166,8 +182,7 @@ fn run_midlet(args: &[String]) {
             "--size" => {
                 let v = val();
                 let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
-                config.screen_width = w.parse().unwrap_or_else(|_| usage());
-                config.screen_height = h.parse().unwrap_or_else(|_| usage());
+                size = Some((w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage())));
             }
             "--midlet" => midlet = Some(val()),
             "--real-saves" => real_saves = true,
@@ -186,89 +201,114 @@ fn run_midlet(args: &[String]) {
                 script.extend(headless::parse_script(&spec).unwrap_or_else(|e| fail(e)));
             }
             s if s.starts_with("--") => usage(),
-            _ => jar = Some(a.clone()),
+            _ => jar = Some(PathBuf::from(a)),
         }
     }
-    if std::env::var_os("J2ME_DEBUG_TEXT").is_some() {
-        config.properties.push(("j2me.debug.text".into(), "1".into()));
-    }
-    let jar_path = PathBuf::from(jar.unwrap_or_else(|| usage()));
+    let Some(out) = shot else {
+        return run_window(jar, size, scale, midlet);
+    };
+
+    // Headless run on a virtual clock (testing).
+    let jar_path = jar.unwrap_or_else(|| usage());
     let jar = open_jar(&jar_path).unwrap_or_else(|e| fail(e));
     if midlet.is_none() {
         midlet = j2me_host::pick_midlet(&jar).unwrap_or_else(|e| fail(e));
     }
-    let (sw, sh) = (config.screen_width, config.screen_height);
+    let mut config = base_config();
+    if let Some((w, h)) = size {
+        (config.screen_width, config.screen_height) = (w, h);
+    }
     let mut vm = Vm::new(Box::new(jar), config);
-    let game = jar_path.file_stem().and_then(|s| s.to_str()).unwrap_or("game").to_string();
-    let plat = if shot.is_some() && real_saves {
-        platform::DesktopPlatform::snapshot(&game)
-    } else if shot.is_some() {
-        platform::DesktopPlatform::in_memory()
-    } else {
-        platform::DesktopPlatform::new(&game)
-    };
-    let mut plat = plat;
+    let game = game_name(&jar_path);
+    let mut plat = if real_saves { platform::DesktopPlatform::snapshot(&game) } else { platform::DesktopPlatform::in_memory() };
     // Headless runs are silent unless asked (J2ME_SOUND=1).
-    plat.set_sound(shot.is_none() || std::env::var_os("J2ME_SOUND").is_some());
-    let waker = plat.waker();
+    plat.set_sound(std::env::var_os("J2ME_SOUND").is_some());
     vm.set_platform(Box::new(plat));
     if let Err(e) = vm.start_midlet(midlet.as_deref()) {
         fail(e);
     }
-    match shot {
-        Some(out) => {
-            let opts = headless::Options { run_ms, out: Some(out), every_ms: every, realtime };
-            let profile = std::env::var_os("J2ME_PROFILE").is_some();
-            let mut next_mem = 0u64;
-            let mut mem_report = |vm: &Vm, now: u64| {
-                if !profile || now < next_mem {
-                    return;
-                }
-                next_mem += 5000;
-                trim_memory();
-                if let Some((_, _, ws, private)) = peak_memory_kb() {
-                    let st = vm.stats();
-                    eprintln!(
-                        "[mem] t={now} ms private {private} KB ws {ws} KB | rust live {} KB | java heap {} KB, {} objects, {} classes",
-                        LIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed) / 1024,
-                        st.heap_bytes / 1024,
-                        st.objects,
-                        st.classes
-                    );
-                }
-            };
-            if let Err(e) = headless::run(&mut vm, &opts, script, None, &mut mem_report) {
-                fail(e);
-            }
-            eprint!("{}", vm.profile_report());
-            if std::env::var_os("J2ME_PROFILE").is_some() {
-                eprintln!("[meta] {}", vm.metadata_report());
-            }
-            print_peak_memory();
+    let opts = headless::Options { run_ms, out: Some(out), every_ms: every, realtime };
+    let profile = std::env::var_os("J2ME_PROFILE").is_some();
+    let mut next_mem = 0u64;
+    let mut mem_report = |vm: &Vm, now: u64| {
+        if !profile || now < next_mem {
+            return;
         }
-        None => {
-            let name = vm
-                .app_property("MIDlet-1")
-                .and_then(|m| m.split(',').next().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(game);
-            #[cfg(windows)]
-            if let Err(e) = win::run(&mut vm, &name, sw, sh, scale, waker.0) {
-                fail(e);
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (name, sw, sh, scale, waker);
-                fail("the window is only implemented on Windows; use --shot");
-            }
-            if std::env::var_os("J2ME_STATS").is_some() {
-                let st = vm.stats();
-                eprintln!(
-                    "[stats] {} insns, {} classes, {} objects, heap {} KB, {} GCs",
-                    st.insns, st.classes, st.objects, st.heap_bytes / 1024, st.gc_count
-                );
-                print_peak_memory();
-            }
+        next_mem += 5000;
+        trim_memory();
+        if let Some((_, _, ws, private)) = peak_memory_kb() {
+            let st = vm.stats();
+            eprintln!(
+                "[mem] t={now} ms private {private} KB ws {ws} KB | rust live {} KB | java heap {} KB, {} objects, {} classes",
+                LIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed) / 1024,
+                st.heap_bytes / 1024,
+                st.objects,
+                st.classes
+            );
+        }
+    };
+    if let Err(e) = headless::run(&mut vm, &opts, script, None, &mut mem_report) {
+        fail(e);
+    }
+    eprint!("{}", vm.profile_report());
+    if profile {
+        eprintln!("[meta] {}", vm.metadata_report());
+    }
+    print_peak_memory();
+}
+
+/// The window, starting with `jar` if given.
+#[cfg(windows)]
+fn run_window(jar: Option<PathBuf>, size: Option<(u32, u32)>, scale: Option<u32>, midlet: Option<String>) {
+    hide_own_console();
+    let mut first_midlet = midlet;
+    let mut factory = |path: &std::path::Path, screen: (u32, u32)| -> Result<win::Session, String> {
+        let jar = open_jar(path)?;
+        // --midlet applies to the jar given on the command line only.
+        let midlet = match first_midlet.take() {
+            Some(m) => Some(m),
+            None => j2me_host::pick_midlet(&jar)?,
+        };
+        let mut config = base_config();
+        (config.screen_width, config.screen_height) = screen;
+        let mut vm = Vm::new(Box::new(jar), config);
+        let game = game_name(path);
+        let plat = platform::DesktopPlatform::new(&game);
+        let waker = plat.waker();
+        vm.set_platform(Box::new(plat));
+        vm.start_midlet(midlet.as_deref()).map_err(|e| e.to_string())?;
+        let title = vm
+            .app_property("MIDlet-1")
+            .and_then(|m| m.split(',').next().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| game.clone());
+        Ok(win::Session { vm, waker: waker.0, title, game, path: path.to_path_buf(), screen })
+    };
+    let io = win::StateIo { save: &state::save, load: &state::load };
+    if let Err(e) = win::run_app(jar, size, scale, &mut factory, io) {
+        fail(e);
+    }
+}
+
+#[cfg(not(windows))]
+fn run_window(_: Option<PathBuf>, _: Option<(u32, u32)>, _: Option<u32>, _: Option<String>) {
+    fail("the window is only implemented on Windows; use --shot or j2me-server");
+}
+
+/// Started from Explorer, the program got a console window of its own: hide it. From a terminal
+/// the console is shared and stays (logs go there).
+#[cfg(windows)]
+fn hide_own_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, n: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut ids = [0u32; 4];
+    // SAFETY: plain FFI calls with a valid buffer.
+    unsafe {
+        if GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) == 1 {
+            FreeConsole();
         }
     }
 }

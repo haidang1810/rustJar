@@ -1,15 +1,19 @@
-//! The Win32 window: game screen (scaled, nearest neighbour) above a small virtual keypad.
-//! Plain FFI, no dependencies. Input goes to the VM as MIDP events; the loop sleeps on a
-//! high-resolution waitable timer until the VM's next deadline or the next window message.
+//! The Win32 window: a menu bar, the game screen (scaled to fit, aspect kept) and an optional
+//! virtual keypad. Plain FFI, no dependencies. The window lives for the whole program; games
+//! are opened, restarted or replaced inside it. Input goes to the VM as MIDP events; the loop
+//! sleeps on a high-resolution waitable timer until the VM's next deadline or the next message.
 
 #![allow(clippy::upper_case_acronyms, non_snake_case)]
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::Instant;
 
 use j2me_core::{keys, ConsoleStream, Host, Input, Vm, Wake};
+
+use crate::settings::Settings;
 
 type HWND = isize;
 type HDC = isize;
@@ -84,6 +88,42 @@ pub(crate) struct BITMAPINFOHEADER {
     pub biClrImportant: u32,
 }
 
+#[repr(C)]
+struct MINMAXINFO {
+    reserved: POINT,
+    max_size: POINT,
+    max_position: POINT,
+    min_track: POINT,
+    max_track: POINT,
+}
+
+#[repr(C)]
+struct OPENFILENAMEW {
+    lStructSize: u32,
+    hwndOwner: HWND,
+    hInstance: isize,
+    lpstrFilter: *const u16,
+    lpstrCustomFilter: *mut u16,
+    nMaxCustFilter: u32,
+    nFilterIndex: u32,
+    lpstrFile: *mut u16,
+    nMaxFile: u32,
+    lpstrFileTitle: *mut u16,
+    nMaxFileTitle: u32,
+    lpstrInitialDir: *const u16,
+    lpstrTitle: *const u16,
+    Flags: u32,
+    nFileOffset: u16,
+    nFileExtension: u16,
+    lpstrDefExt: *const u16,
+    lCustData: isize,
+    lpfnHook: isize,
+    lpTemplateName: *const u16,
+    pvReserved: *mut c_void,
+    dwReserved: u32,
+    FlagsEx: u32,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(c: *const WNDCLASSEXW) -> u16;
@@ -131,6 +171,18 @@ extern "system" {
     fn OpenClipboard(h: HWND) -> i32;
     fn CloseClipboard() -> i32;
     fn GetClipboardData(format: u32) -> HANDLE;
+    fn GetClientRect(h: HWND, r: *mut RECT) -> i32;
+    fn GetWindowRect(h: HWND, r: *mut RECT) -> i32;
+    fn SetWindowPos(h: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn CreateMenu() -> isize;
+    fn CreatePopupMenu() -> isize;
+    fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+    fn SetMenu(h: HWND, menu: isize) -> i32;
+    fn DrawMenuBar(h: HWND) -> i32;
+    fn DestroyMenu(menu: isize) -> i32;
+    fn GetMenu(h: HWND) -> isize;
+    fn MessageBoxW(h: HWND, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    fn IsIconic(h: HWND) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -151,6 +203,7 @@ extern "system" {
         rop: u32,
     ) -> i32;
     fn SetStretchBltMode(dc: HDC, mode: i32) -> i32;
+    fn SetBrushOrgEx(dc: HDC, x: i32, y: i32, old: *mut POINT) -> i32;
     fn CreateSolidBrush(color: u32) -> isize;
     fn DeleteObject(o: isize) -> i32;
     fn SetBkMode(dc: HDC, mode: i32) -> i32;
@@ -183,24 +236,47 @@ extern "system" {
     fn SetWaitableTimer(t: HANDLE, due: *const i64, period: i32, f: *const c_void, a: *const c_void, resume: i32) -> i32;
 }
 
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OPENFILENAMEW) -> i32;
+    fn GetSaveFileNameW(ofn: *mut OPENFILENAMEW) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn DragAcceptFiles(h: HWND, accept: i32);
+    fn DragQueryFileW(drop: isize, i: u32, buf: *mut u16, n: u32) -> u32;
+    fn DragFinish(drop: isize);
+}
+
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
+const WM_QUIT: u32 = 0x0012;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
+const WM_COMMAND: u32 = 0x0111;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
-const WM_QUIT: u32 = 0x0012;
-const WM_ACTIVATE: u32 = 0x0006;
+const WM_DROPFILES: u32 = 0x0233;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const QS_ALLINPUT: u32 = 0x04FF;
-const WS_STYLE: u32 = 0x00C0_0000 | 0x0008_0000 | 0x0002_0000; // caption, sysmenu, minimize
+/// WS_OVERLAPPEDWINDOW: resizable, with minimize / maximize.
+const WS_STYLE: u32 = 0x00CF_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
+const MF_STRING: u32 = 0;
+const MF_GRAYED: u32 = 1;
+const MF_CHECKED: u32 = 8;
+const MF_POPUP: u32 = 0x10;
+const MF_SEPARATOR: u32 = 0x800;
 
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -208,6 +284,31 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
 
 fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+// ---------------------------------------------------------------- menu
+
+const ID_OPEN: usize = 1001;
+const ID_RESTART: usize = 1002;
+const ID_SAVE_STATE: usize = 1003;
+const ID_LOAD_STATE: usize = 1004;
+const ID_EXIT: usize = 1005;
+const ID_RECENT: usize = 1100; // + index
+const ID_KEYPAD: usize = 2001;
+const ID_VIETNAMESE: usize = 2002;
+const ID_SCREEN: usize = 2100; // + index into SCREENS
+const ID_ZOOM: usize = 2200; // + factor
+
+const SCREENS: [(u32, u32); 7] = [(128, 160), (176, 208), (176, 220), (240, 320), (320, 240), (360, 640), (480, 800)];
+
+/// What the user asked for through the menu (handled by the main loop).
+enum Action {
+    Open(PathBuf),
+    Restart,
+    SaveState(PathBuf),
+    LoadState(PathBuf),
+    Screen(u32, u32),
+    Exit,
 }
 
 // ---------------------------------------------------------------- keypad
@@ -219,7 +320,6 @@ struct Key {
 
 const KEY_ROWS: usize = 3;
 const KEY_COLS: usize = 5;
-const KEY_H: i32 = 34;
 const KEYPAD: [Key; KEY_ROWS * KEY_COLS] = [
     Key { label: "Trái", code: keys::SOFT_LEFT },
     Key { label: "1", code: b'1' as i32 },
@@ -238,19 +338,29 @@ const KEYPAD: [Key; KEY_ROWS * KEY_COLS] = [
     Key { label: "C", code: keys::CLEAR },
 ];
 
+/// Key height for a client width: big enough to hit easily, growing with the window.
+fn key_height(client_w: i32) -> i32 {
+    (client_w / 8).clamp(44, 72)
+}
+
 // ---------------------------------------------------------------- window state
 
 struct State {
     hwnd: HWND,
-    /// Screen size in game pixels and the display scale.
+    /// Game screen size in game pixels (0 when no game is loaded).
     sw: i32,
     sh: i32,
-    scale: i32,
+    /// Client area size.
+    cw: i32,
+    ch: i32,
+    keypad: bool,
+    key_h: i32,
     pixels: Vec<u32>,
     inputs: Vec<Input>,
+    actions: Vec<Action>,
     /// Text pasted with Ctrl+V / Shift+Insert, typed into the game as characters.
     pasted: String,
-    /// Accept keys typed by other programs, i.e. Vietnamese input methods such as Unikey (F12).
+    /// Accept keys typed by other programs, i.e. Vietnamese input methods such as Unikey.
     /// Off by default: a phone gets raw keys, and Telex would turn "vcxj" into accented letters.
     vietnamese: bool,
     /// Keys held down (for repeat detection in the keyboard hook).
@@ -260,36 +370,113 @@ struct State {
     held_key: Option<usize>,
     /// The left button went down on the game screen.
     dragging: bool,
-    close_requested: bool,
     ui_font: isize,
+    settings: Settings,
+    game_loaded: bool,
+    /// Short name of the running game (for save-state file names).
+    game: String,
 }
 
 impl State {
-    fn screen_rect(&self) -> RECT {
-        RECT { left: 0, top: 0, right: self.sw * self.scale, bottom: self.sh * self.scale }
+    fn keypad_h(&self) -> i32 {
+        if self.keypad {
+            KEY_ROWS as i32 * self.key_h + 8
+        } else {
+            0
+        }
+    }
+
+    /// Area above the keypad.
+    fn game_area(&self) -> RECT {
+        RECT { left: 0, top: 0, right: self.cw, bottom: (self.ch - self.keypad_h()).max(0) }
+    }
+
+    /// Where the game screen is drawn: as large as fits, aspect kept, centred.
+    fn game_rect(&self) -> RECT {
+        let a = self.game_area();
+        let (aw, ah) = (a.right - a.left, a.bottom - a.top);
+        if self.sw <= 0 || self.sh <= 0 || aw <= 0 || ah <= 0 {
+            return a;
+        }
+        let mut f = (aw as f64 / self.sw as f64).min(ah as f64 / self.sh as f64);
+        // Snap to a whole factor when close: sharper pixels.
+        if f >= 1.0 && f - f.floor() < 0.08 {
+            f = f.floor();
+        }
+        let (gw, gh) = ((self.sw as f64 * f).round() as i32, (self.sh as f64 * f).round() as i32);
+        let (x, y) = ((aw - gw) / 2, (ah - gh) / 2);
+        RECT { left: x, top: y, right: x + gw, bottom: y + gh }
     }
 
     fn key_rect(&self, i: usize) -> RECT {
-        let w = self.sw * self.scale;
         let (row, col) = ((i / KEY_COLS) as i32, (i % KEY_COLS) as i32);
-        let top = self.sh * self.scale + 4 + row * KEY_H;
-        let (l, r) = (w * col / KEY_COLS as i32, w * (col + 1) / KEY_COLS as i32);
-        RECT { left: l + 3, top: top + 2, right: r - 3, bottom: top + KEY_H - 2 }
-    }
-
-    fn client_height(&self) -> i32 {
-        self.sh * self.scale + 4 + KEY_ROWS as i32 * KEY_H + 4
+        let top = self.game_area().bottom + 4 + row * self.key_h;
+        let (l, r) = (self.cw * col / KEY_COLS as i32, self.cw * (col + 1) / KEY_COLS as i32);
+        RECT { left: l + 3, top: top + 2, right: r - 3, bottom: top + self.key_h - 2 }
     }
 
     fn key_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !self.keypad {
+            return None;
+        }
         (0..KEYPAD.len()).find(|&i| {
             let r = self.key_rect(i);
             x >= r.left && x < r.right && y >= r.top && y < r.bottom
         })
     }
 
+    fn in_game(&self, x: i32, y: i32) -> bool {
+        let r = self.game_rect();
+        self.game_loaded && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
     fn to_game(&self, x: i32, y: i32) -> (i32, i32) {
-        ((x / self.scale).clamp(0, self.sw - 1), (y / self.scale).clamp(0, self.sh - 1))
+        let r = self.game_rect();
+        let (gw, gh) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        (((x - r.left) * self.sw / gw).clamp(0, self.sw - 1), ((y - r.top) * self.sh / gh).clamp(0, self.sh - 1))
+    }
+
+    unsafe fn relayout(&mut self) {
+        let mut r = RECT::default();
+        GetClientRect(self.hwnd, &mut r);
+        self.cw = r.right - r.left;
+        self.ch = r.bottom - r.top;
+        let kh = key_height(self.cw);
+        if kh != self.key_h || self.ui_font == 0 {
+            self.key_h = kh;
+            if self.ui_font != 0 {
+                DeleteObject(self.ui_font);
+            }
+            self.ui_font = CreateFontW(-(kh * 2 / 5), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        }
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+
+    /// Resize the window so the game shows at `zoom` x its size.
+    unsafe fn zoom(&mut self, zoom: i32) {
+        if self.sw <= 0 {
+            return;
+        }
+        let cw = self.sw * zoom;
+        let kh = if self.keypad { KEY_ROWS as i32 * key_height(cw) + 8 } else { 0 };
+        self.set_client_size(cw, self.sh * zoom + kh);
+    }
+
+    unsafe fn set_client_size(&mut self, cw: i32, ch: i32) {
+        let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
+        AdjustWindowRect(&mut r, WS_STYLE, 1);
+        // SWP_NOMOVE | SWP_NOZORDER
+        SetWindowPos(self.hwnd, 0, 0, 0, r.right - r.left, r.bottom - r.top, 0x2 | 0x4);
+        // WM_SIZE arrived while the state was borrowed: lay out now.
+        self.relayout();
+    }
+
+    unsafe fn update_title(&self) {
+        let mut t = if self.game_loaded { format!("{} - J2ME", self.title) } else { "J2ME - chưa mở game".to_string() };
+        if self.vietnamese {
+            t.push_str(" [gõ tiếng Việt]");
+        }
+        SetWindowTextW(self.hwnd, wide(&t).as_ptr());
     }
 }
 
@@ -326,6 +513,172 @@ fn map_vk(vk: usize) -> Option<i32> {
     })
 }
 
+// ---------------------------------------------------------------- menu bar
+
+unsafe fn build_menu(s: &State) -> isize {
+    let bar = CreateMenu();
+    let file = CreatePopupMenu();
+    let item = |m: isize, flags: u32, id: usize, text: &str| {
+        AppendMenuW(m, flags, id, wide(text).as_ptr());
+    };
+    let loaded = if s.game_loaded { 0 } else { MF_GRAYED };
+    item(file, MF_STRING, ID_OPEN, "&Mở file JAR...");
+    let recent = CreatePopupMenu();
+    if s.settings.recent.is_empty() {
+        item(recent, MF_GRAYED, 0, "(trống)");
+    }
+    for (i, r) in s.settings.recent.iter().enumerate() {
+        item(recent, MF_STRING, ID_RECENT + i, &format!("&{} {}", i + 1, r.replace('&', "&&")));
+    }
+    item(file, MF_POPUP, recent as usize, "Mở &gần đây");
+    item(file, MF_STRING | loaded, ID_RESTART, "&Khởi động lại game");
+    item(file, MF_SEPARATOR, 0, "");
+    item(file, MF_STRING | loaded, ID_SAVE_STATE, "&Lưu trạng thái...");
+    item(file, MF_STRING | loaded, ID_LOAD_STATE, "&Tải trạng thái...");
+    item(file, MF_SEPARATOR, 0, "");
+    item(file, MF_STRING, ID_EXIT, "T&hoát");
+    item(bar, MF_POPUP, file as usize, "&Tệp");
+
+    let opts = CreatePopupMenu();
+    let check = |on: bool| if on { MF_CHECKED } else { 0 };
+    item(opts, MF_STRING | check(s.keypad), ID_KEYPAD, "Hiện &bàn phím ảo");
+    item(opts, MF_STRING | check(s.vietnamese), ID_VIETNAMESE, "&Gõ tiếng Việt (Unikey)");
+    item(opts, MF_SEPARATOR, 0, "");
+    let screens = CreatePopupMenu();
+    for (i, &(w, h)) in SCREENS.iter().enumerate() {
+        let label = if (w, h) == (240, 320) { format!("{w} x {h} (mặc định)") } else { format!("{w} x {h}") };
+        item(screens, MF_STRING | check(s.settings.screen == (w, h)), ID_SCREEN + i, &label);
+    }
+    item(opts, MF_POPUP, screens as usize, "&Kích thước màn hình");
+    let zoom = CreatePopupMenu();
+    for z in 1..=4 {
+        item(zoom, MF_STRING | loaded, ID_ZOOM + z, &format!("x&{z}"));
+    }
+    item(opts, MF_POPUP, zoom as usize, "&Phóng to cửa sổ");
+    item(bar, MF_POPUP, opts as usize, "Tù&y chọn");
+    bar
+}
+
+/// Rebuild the menu bar (checks, recent files, enabled items).
+unsafe fn refresh_menu(s: &State) {
+    let old = GetMenu(s.hwnd);
+    SetMenu(s.hwnd, build_menu(s));
+    if old != 0 {
+        DestroyMenu(old);
+    }
+    DrawMenuBar(s.hwnd);
+}
+
+/// A file dialog; None if cancelled.
+unsafe fn file_dialog(owner: HWND, save: bool, filter: &str, title: &str, dir: &str, def_ext: &str, name: &str) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 1024];
+    for (i, u) in name.encode_utf16().take(1000).enumerate() {
+        buf[i] = u;
+    }
+    // Filter strings are pairs separated by NULs, ending with two NULs.
+    let filter: Vec<u16> = filter.encode_utf16().map(|u| if u == b'|' as u16 { 0 } else { u }).chain([0, 0]).collect();
+    let (title, dir, ext) = (wide(title), wide(dir), wide(def_ext));
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    if !dir.is_empty() {
+        ofn.lpstrInitialDir = dir.as_ptr();
+    }
+    ofn.lpstrDefExt = ext.as_ptr();
+    // OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST, plus FILEMUSTEXIST or OVERWRITEPROMPT
+    ofn.Flags = 0x80000 | 0x8 | 0x800 | if save { 0x2 } else { 0x1000 };
+    let ok = if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+}
+
+unsafe fn message(owner: HWND, text: &str, error: bool) {
+    MessageBoxW(owner, wide(text).as_ptr(), wide("J2ME").as_ptr(), if error { 0x10 } else { 0x40 });
+}
+
+fn states_dir(game: &str) -> PathBuf {
+    crate::settings::data_dir().join("states").join(j2me_host::store::encode_name(game))
+}
+
+unsafe fn on_command(h: HWND, id: usize) {
+    // Dialogs run their own message loop: take what is needed from the state first.
+    let (game, last_dir) = with_state(|s| (s.game.clone(), s.settings.last_dir.clone())).unwrap_or_default();
+    let action = match id {
+        ID_OPEN => file_dialog(h, false, "Game J2ME (*.jar)|*.jar|Tất cả|*.*", "Mở file JAR", &last_dir, "jar", "").map(Action::Open),
+        ID_RESTART => Some(Action::Restart),
+        ID_SAVE_STATE | ID_LOAD_STATE => {
+            let dir = states_dir(&game);
+            let _ = std::fs::create_dir_all(&dir);
+            let save = id == ID_SAVE_STATE;
+            let stamp = chrono_like_stamp();
+            let name = if save { format!("{game} {stamp}.j2ms") } else { String::new() };
+            let title = if save { "Lưu trạng thái game" } else { "Tải trạng thái game" };
+            file_dialog(h, save, "Trạng thái game (*.j2ms)|*.j2ms", title, &dir.display().to_string(), "j2ms", &name)
+                .map(|p| if save { Action::SaveState(p) } else { Action::LoadState(p) })
+        }
+        ID_EXIT => Some(Action::Exit),
+        ID_KEYPAD => {
+            with_state(|s| {
+                s.keypad = !s.keypad;
+                s.settings.keypad = s.keypad;
+                s.settings.save();
+                // Keep the game the same size: grow or shrink the window by the keypad.
+                let kh = KEY_ROWS as i32 * s.key_h + 8;
+                let (cw, ch) = (s.cw, if s.keypad { s.ch + kh } else { (s.ch - kh).max(80) });
+                s.set_client_size(cw, ch);
+                s.relayout();
+                refresh_menu(s);
+            });
+            None
+        }
+        ID_VIETNAMESE => {
+            toggle_vietnamese();
+            None
+        }
+        _ if (ID_SCREEN..ID_SCREEN + SCREENS.len()).contains(&id) => {
+            let (w, h) = SCREENS[id - ID_SCREEN];
+            Some(Action::Screen(w, h))
+        }
+        _ if (ID_ZOOM + 1..=ID_ZOOM + 4).contains(&id) => {
+            with_state(|s| s.zoom((id - ID_ZOOM) as i32));
+            None
+        }
+        _ if (ID_RECENT..ID_RECENT + 8).contains(&id) => {
+            with_state(|s| s.settings.recent.get(id - ID_RECENT).cloned()).flatten().map(|p| Action::Open(PathBuf::from(p)))
+        }
+        _ => None,
+    };
+    if let Some(a) = action {
+        with_state(|s| s.actions.push(a));
+    }
+}
+
+/// "2026-12-10 14.05.33" in local time is not available without a time zone library; a sortable
+/// UTC stamp is good enough for a default file name.
+fn chrono_like_stamp() -> String {
+    let secs = j2me_host::epoch_ms() / 1000;
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Civil date from days since 1970-01-01.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{y:04}-{m:02}-{d:02} {:02}.{:02}.{:02}", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_PAINT => {
@@ -336,16 +689,40 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isiz
             0
         }
         WM_ERASEBKGND => 1,
+        WM_SIZE => {
+            with_state(|s| s.relayout());
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let mm = &mut *(l as *mut MINMAXINFO);
+            mm.min_track = POINT { x: 220, y: 200 };
+            0
+        }
+        WM_COMMAND => {
+            on_command(h, w & 0xFFFF);
+            0
+        }
+        WM_DROPFILES => {
+            let mut buf = [0u16; 1024];
+            let n = DragQueryFileW(w as isize, 0, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            DragFinish(w as isize);
+            if n > 0 {
+                let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+                with_state(|s| s.actions.push(Action::Open(p)));
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(l);
             with_state(|s| {
-                let r = s.screen_rect();
-                if y < r.bottom {
+                if s.in_game(x, y) {
                     let (gx, gy) = s.to_game(x, y);
                     s.inputs.push(Input::PointerPressed(gx, gy));
                     s.dragging = true;
                 } else if let Some(k) = s.key_at(x, y) {
-                    s.inputs.push(Input::KeyPressed(KEYPAD[k].code));
+                    if s.game_loaded {
+                        s.inputs.push(Input::KeyPressed(KEYPAD[k].code));
+                    }
                     s.held_key = Some(k);
                     let kr = s.key_rect(k);
                     InvalidateRect(s.hwnd, &kr, 0);
@@ -373,7 +750,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isiz
                     s.dragging = false;
                 }
                 if let Some(k) = s.held_key.take() {
-                    s.inputs.push(Input::KeyReleased(KEYPAD[k].code));
+                    if s.game_loaded {
+                        s.inputs.push(Input::KeyReleased(KEYPAD[k].code));
+                    }
                     let kr = s.key_rect(k);
                     InvalidateRect(s.hwnd, &kr, 0);
                 }
@@ -385,10 +764,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isiz
             // Raw mode: the keyboard hook already handled the key (see keyboard_hook).
             if !with_state(|s| s.vietnamese).unwrap_or(false) {
                 return if msg == WM_SYSKEYDOWN { DefWindowProcW(h, msg, w, l) } else { 0 };
-            }
-            if w == 0x7B {
-                toggle_vietnamese();
-                return 0;
             }
             let ctrl = GetKeyState(0x11) < 0;
             let shift = GetKeyState(0x10) < 0;
@@ -432,18 +807,19 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isiz
             0
         }
         WM_ACTIVATE => {
-            // Losing focus releases a held pointer so the game does not see a stuck press.
+            // Losing focus releases a held keypad button so the game does not see a stuck press.
             if w & 0xFFFF == 0 {
                 with_state(|s| {
                     if let Some(k) = s.held_key.take() {
                         s.inputs.push(Input::KeyReleased(KEYPAD[k].code));
                     }
+                    s.held_vks.clear();
                 });
             }
             DefWindowProcW(h, msg, w, l)
         }
         WM_CLOSE => {
-            with_state(|s| s.close_requested = true);
+            with_state(|s| s.actions.push(Action::Exit));
             0
         }
         WM_DESTROY => {
@@ -481,8 +857,8 @@ unsafe fn clipboard_text(h: HWND) -> Option<String> {
 // Input methods such as Unikey rewrite typing (Telex turns "vcxj" into accented letters, and they
 // may swallow a key and send it again). A phone gets raw keys, so by default the window reads the
 // keyboard through a low-level hook, which runs before those programs, uses only physical key
-// events (not LLKHF_INJECTED ones) and ignores the window messages. F12 switches to Vietnamese
-// typing, which uses the normal (input-method processed) messages instead.
+// events (not LLKHF_INJECTED ones) and ignores the window messages. "Gõ tiếng Việt" in the
+// options menu switches to the normal (input-method processed) messages instead.
 
 #[repr(C)]
 struct KbdLlHook {
@@ -497,8 +873,8 @@ unsafe fn toggle_vietnamese() {
     with_state(|s| {
         s.vietnamese = !s.vietnamese;
         s.held_vks.clear();
-        let t = if s.vietnamese { format!("{} [gõ tiếng Việt]", s.title) } else { s.title.clone() };
-        SetWindowTextW(s.hwnd, wide(&t).as_ptr());
+        s.update_title();
+        refresh_menu(s);
     });
 }
 
@@ -527,7 +903,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: usize, l: isize) -> isize 
     let injected = k.flags & 0x10 != 0;
     if code >= 0 && !injected {
         with_state(|s| {
-            if s.vietnamese || GetForegroundWindow() != s.hwnd {
+            if s.vietnamese || !s.game_loaded || GetForegroundWindow() != s.hwnd {
                 return;
             }
             let vk = k.vk;
@@ -535,15 +911,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: usize, l: isize) -> isize 
                 let repeat = s.held_vks.contains(&vk);
                 if !repeat {
                     s.held_vks.push(vk);
-                }
-                if vk == 0x7B {
-                    if !repeat {
-                        s.vietnamese = true;
-                        s.held_vks.clear();
-                        let t = format!("{} [gõ tiếng Việt]", s.title);
-                        SetWindowTextW(s.hwnd, wide(&t).as_ptr());
-                    }
-                    return;
                 }
                 let ctrl = GetAsyncKeyState(0x11) < 0;
                 let shift = GetAsyncKeyState(0x10) < 0;
@@ -586,7 +953,21 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: usize, l: isize) -> isize 
 }
 
 unsafe fn paint(s: &State, dc: HDC) {
-    if !s.pixels.is_empty() {
+    let area = s.game_area();
+    let black = CreateSolidBrush(rgb(0x10, 0x10, 0x12));
+    let g = s.game_rect();
+    if s.game_loaded && !s.pixels.is_empty() {
+        // Letterbox bars around the game.
+        for r in [
+            RECT { left: area.left, top: area.top, right: area.right, bottom: g.top },
+            RECT { left: area.left, top: g.bottom, right: area.right, bottom: area.bottom },
+            RECT { left: area.left, top: g.top, right: g.left, bottom: g.bottom },
+            RECT { left: g.right, top: g.top, right: area.right, bottom: g.bottom },
+        ] {
+            if r.right > r.left && r.bottom > r.top {
+                FillRect(dc, &r, black);
+            }
+        }
         let bi = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: s.sw,
@@ -595,35 +976,41 @@ unsafe fn paint(s: &State, dc: HDC) {
             biBitCount: 32,
             ..Default::default()
         };
-        SetStretchBltMode(dc, 3); // COLORONCOLOR: nearest neighbour
-        StretchDIBits(
-            dc,
-            0,
-            0,
-            s.sw * s.scale,
-            s.sh * s.scale,
-            0,
-            0,
-            s.sw,
-            s.sh,
-            s.pixels.as_ptr() as *const c_void,
-            &bi,
-            0,
-            0x00CC_0020,
-        );
+        let (gw, gh) = (g.right - g.left, g.bottom - g.top);
+        if gw % s.sw == 0 && gh % s.sh == 0 {
+            SetStretchBltMode(dc, 3); // COLORONCOLOR: crisp pixels at whole factors
+        } else {
+            SetStretchBltMode(dc, 4); // HALFTONE: smooth at other sizes
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+        }
+        StretchDIBits(dc, g.left, g.top, gw, gh, 0, 0, s.sw, s.sh, s.pixels.as_ptr() as *const c_void, &bi, 0, 0x00CC_0020);
     } else {
-        let b = CreateSolidBrush(0);
-        FillRect(dc, &s.screen_rect(), b);
-        DeleteObject(b);
+        FillRect(dc, &area, black);
+        if !s.game_loaded {
+            SetBkMode(dc, 1);
+            SetTextColor(dc, rgb(0xB0, 0xB4, 0xBC));
+            let old = SelectObject(dc, s.ui_font);
+            let text: Vec<u16> = "Chưa mở game\n\nTệp ▸ Mở file JAR...\nhoặc kéo thả file .jar vào đây".encode_utf16().collect();
+            let mut r = area;
+            let mut measure = r;
+            // DT_CALCRECT | DT_CENTER | DT_WORDBREAK, then centre vertically.
+            DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut measure, 0x400 | 0x1 | 0x10);
+            let th = measure.bottom - measure.top;
+            r.top = (area.bottom - th) / 2;
+            DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut r, 0x1 | 0x10);
+            SelectObject(dc, old);
+        }
     }
-    // Keypad
-    let w = s.sw * s.scale;
+    DeleteObject(black);
+    if !s.keypad {
+        return;
+    }
     let bg = CreateSolidBrush(rgb(0x20, 0x22, 0x26));
     let key_bg = CreateSolidBrush(rgb(0x3A, 0x3D, 0x44));
     let key_down = CreateSolidBrush(rgb(0x5A, 0x7F, 0xC0));
-    FillRect(dc, &RECT { left: 0, top: s.sh * s.scale, right: w, bottom: s.client_height() }, bg);
+    FillRect(dc, &RECT { left: 0, top: area.bottom, right: s.cw, bottom: s.ch }, bg);
     SetBkMode(dc, 1);
-    SetTextColor(dc, rgb(0xE8, 0xE8, 0xE8));
+    SetTextColor(dc, if s.game_loaded { rgb(0xE8, 0xE8, 0xE8) } else { rgb(0x80, 0x84, 0x8C) });
     let old = SelectObject(dc, s.ui_font);
     for (i, k) in KEYPAD.iter().enumerate() {
         let mut r = s.key_rect(i);
@@ -648,26 +1035,52 @@ impl Host for WinHost {
             if width as i32 == s.sw && height as i32 == s.sh {
                 s.pixels.clear();
                 s.pixels.extend_from_slice(argb);
-                let r = s.screen_rect();
+                let r = s.game_rect();
                 unsafe { InvalidateRect(s.hwnd, &r, 0) };
             }
         });
     }
 }
 
-/// Run the MIDlet in a window until it exits or the window is closed.
-pub fn run(vm: &mut Vm, title: &str, sw: u32, sh: u32, scale: Option<u32>, net_event: isize) -> Result<(), String> {
+// ---------------------------------------------------------------- sessions
+
+/// A running game.
+pub struct Session {
+    pub vm: Vm,
+    /// Event signalled when sockets or sounds have news.
+    pub waker: isize,
+    /// Window title (the MIDlet's name).
+    pub title: String,
+    /// Short name (jar file stem) for save-state files.
+    pub game: String,
+    pub path: PathBuf,
+    pub screen: (u32, u32),
+}
+
+/// Creates a session for a jar and a screen size.
+pub type Factory<'a> = &'a mut dyn FnMut(&Path, (u32, u32)) -> Result<Session, String>;
+
+/// Saves and restores a session's state (see crate::state).
+pub struct StateIo<'a> {
+    pub save: &'a dyn Fn(&mut Session, &Path) -> Result<(), String>,
+    pub load: &'a dyn Fn(&mut Session, &Path) -> Result<(), String>,
+}
+
+/// What to do once the running game has stopped.
+enum Then {
+    Open(PathBuf),
+    Exit,
+}
+
+/// Run the window until the user quits. `initial`: a jar to open right away. `screen`: a screen
+/// size forced from the command line (otherwise the one in the settings).
+pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Option<u32>, factory: Factory, io: StateIo) -> Result<(), String> {
     unsafe {
         SetProcessDPIAware();
-        let (sw, sh) = (sw as i32, sh as i32);
-        // Largest integer scale whose window fits on the screen.
-        let scale = match scale {
-            Some(s) => s.max(1) as i32,
-            None => {
-                let avail = GetSystemMetrics(1) - 120; // SM_CYSCREEN minus taskbar and title
-                ((avail - KEY_ROWS as i32 * KEY_H) / sh).clamp(1, 4)
-            }
-        };
+        let mut settings = Settings::load();
+        if let Some(sz) = screen {
+            settings.screen = sz;
+        }
         let inst = GetModuleHandleW(null());
         let class = wide("j2me-emu");
         let wc = WNDCLASSEXW {
@@ -687,45 +1100,72 @@ pub fn run(vm: &mut Vm, title: &str, sw: u32, sh: u32, scale: Option<u32>, net_e
         if RegisterClassExW(&wc) == 0 {
             return Err("RegisterClassExW failed".into());
         }
-        let ui_font = CreateFontW(-15 * scale.min(2) / 2 - 4, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        let (sw, sh) = (settings.screen.0 as i32, settings.screen.1 as i32);
+        // Default size: the largest whole zoom (up to 4) whose window fits in the work area.
+        let outer = |z: i32| {
+            let kh = if settings.keypad { KEY_ROWS as i32 * key_height(sw * z) + 8 } else { 0 };
+            let mut r = RECT { left: 0, top: 0, right: sw * z, bottom: sh * z + kh };
+            AdjustWindowRect(&mut r, WS_STYLE, 1);
+            r
+        };
+        let zoom = match scale {
+            Some(z) => z.max(1) as i32,
+            None => {
+                // SM_CXMAXIMIZED / SM_CYMAXIMIZED: a maximized window, i.e. the work area.
+                let (mw, mh) = (GetSystemMetrics(61), GetSystemMetrics(62));
+                (1..=4).rev().find(|&z| {
+                    let r = outer(z);
+                    r.right - r.left <= mw && r.bottom - r.top <= mh - 16
+                })
+                .unwrap_or(1)
+            }
+        };
+        let r = outer(zoom);
+        let (mut x, mut y, mut w, mut h) = (0x8000_0000u32 as i32, 0x8000_0000u32 as i32, r.right - r.left, r.bottom - r.top);
+        if let (Some((sx, sy, ww, wh)), None) = (settings.window, scale) {
+            // Keep a saved position only if it is (mostly) on the screen.
+            let (vw, vh) = (GetSystemMetrics(78), GetSystemMetrics(79)); // SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+            if sx > -ww / 2 && sy >= -10 && sx < vw - 50 && sy < vh - 50 {
+                (x, y, w, h) = (sx, sy, ww, wh);
+            }
+        }
+        let keypad = settings.keypad;
         let mut state = State {
             hwnd: 0,
-            sw,
-            sh,
-            scale,
+            sw: 0,
+            sh: 0,
+            cw: 0,
+            ch: 0,
+            keypad,
+            key_h: 0,
             pixels: Vec::new(),
             inputs: Vec::new(),
+            actions: Vec::new(),
             pasted: String::new(),
             held_key: None,
             dragging: false,
-            close_requested: false,
             vietnamese: false,
             held_vks: Vec::new(),
-            title: title.to_string(),
-            ui_font,
+            title: String::new(),
+            ui_font: 0,
+            settings,
+            game_loaded: false,
+            game: String::new(),
         };
-        let mut r = RECT { left: 0, top: 0, right: sw * scale, bottom: state.client_height() };
-        AdjustWindowRect(&mut r, WS_STYLE, 0);
-        let t = wide(title);
-        let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
-            t.as_ptr(),
-            WS_STYLE | WS_VISIBLE,
-            0x8000_0000u32 as i32,
-            0x8000_0000u32 as i32,
-            r.right - r.left,
-            r.bottom - r.top,
-            0,
-            0,
-            inst,
-            null_mut(),
-        );
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("J2ME").as_ptr(), WS_STYLE, x, y, w, h, 0, 0, inst, null_mut());
         if hwnd == 0 {
             return Err("CreateWindowExW failed".into());
         }
         state.hwnd = hwnd;
+        SetMenu(hwnd, build_menu(&state));
         STATE.with(|s| *s.borrow_mut() = Some(state));
+        with_state(|s| {
+            s.relayout();
+            s.update_title();
+        });
+        DragAcceptFiles(hwnd, 1);
+        SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x40); // SWP_SHOWWINDOW
+        let _ = WS_VISIBLE;
 
         // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 1803+): precise sleeps without
         // raising the system timer rate.
@@ -733,13 +1173,40 @@ pub fn run(vm: &mut Vm, title: &str, sw: u32, sh: u32, scale: Option<u32>, net_e
         if timer == 0 {
             timer = CreateWaitableTimerExW(null(), null(), 0, 0x1F_0003);
         }
-
         let hook = SetWindowsHookExW(13 /* WH_KEYBOARD_LL */, keyboard_hook, inst, 0);
-        let start = Instant::now();
+
+        let mut session: Option<Session> = None;
+        let mut start = Instant::now();
         let mut host = WinHost;
-        let mut close_deadline: Option<u64> = None;
+        // Stopping the running game: deadline (ms of its clock) and what comes next.
+        let mut stopping: Option<(u64, Then)> = None;
+        let mut to_open = initial;
+        let mut quit = false;
         let mut msg: MSG = std::mem::zeroed();
         'main: loop {
+            if let Some(p) = to_open.take() {
+                let screen = with_state(|s| s.settings.screen).unwrap_or((240, 320));
+                match factory(&p, screen) {
+                    Ok(sess) => {
+                        with_state(|s| {
+                            s.sw = sess.screen.0 as i32;
+                            s.sh = sess.screen.1 as i32;
+                            s.pixels.clear();
+                            s.game_loaded = true;
+                            s.title = sess.title.clone();
+                            s.game = sess.game.clone();
+                            s.settings.add_recent(&p.display().to_string());
+                            s.settings.save();
+                            s.update_title();
+                            refresh_menu(s);
+                            InvalidateRect(s.hwnd, null(), 0);
+                        });
+                        session = Some(sess);
+                        start = Instant::now();
+                    }
+                    Err(e) => message(hwnd, &format!("Không mở được game:\n{}\n\n{e}", p.display()), true),
+                }
+            }
             while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
                 if msg.message == WM_QUIT {
                     break 'main;
@@ -748,38 +1215,123 @@ pub fn run(vm: &mut Vm, title: &str, sw: u32, sh: u32, scale: Option<u32>, net_e
                 DispatchMessageW(&msg);
             }
             let now = start.elapsed().as_millis() as u64;
-            let (inputs, pasted, close) = with_state(|s| {
-                (std::mem::take(&mut s.inputs), std::mem::take(&mut s.pasted), std::mem::take(&mut s.close_requested))
+            let (inputs, pasted, actions) = with_state(|s| {
+                (std::mem::take(&mut s.inputs), std::mem::take(&mut s.pasted), std::mem::take(&mut s.actions))
             })
             .unwrap_or_default();
-            for i in inputs {
-                vm.input(i);
+            for a in actions {
+                let then = match a {
+                    Action::Open(p) => Then::Open(p),
+                    Action::Restart => match &session {
+                        Some(sess) => Then::Open(sess.path.clone()),
+                        None => continue,
+                    },
+                    Action::Screen(w, h) => {
+                        with_state(|s| {
+                            s.settings.screen = (w, h);
+                            s.settings.save();
+                            refresh_menu(s);
+                        });
+                        match &session {
+                            Some(sess) => Then::Open(sess.path.clone()),
+                            None => continue,
+                        }
+                    }
+                    Action::Exit => Then::Exit,
+                    Action::SaveState(p) => {
+                        if let Some(sess) = session.as_mut() {
+                            if let Err(e) = (io.save)(sess, &p) {
+                                message(hwnd, &format!("Không lưu được trạng thái:\n{e}"), true);
+                            }
+                        }
+                        continue;
+                    }
+                    Action::LoadState(p) => {
+                        if let Some(sess) = session.as_mut() {
+                            match (io.load)(sess, &p) {
+                                Ok(()) => with_state(|s| s.pixels.clear()).unwrap_or(()),
+                                Err(e) => message(hwnd, &format!("Không tải được trạng thái:\n{e}"), true),
+                            }
+                        }
+                        continue;
+                    }
+                };
+                match (&session, &stopping) {
+                    (None, _) => match then {
+                        Then::Open(p) => to_open = Some(p),
+                        Then::Exit => quit = true,
+                    },
+                    // Let the MIDlet save its data in destroyApp, but do not wait forever.
+                    (Some(_), None) => {
+                        if let Some(sess) = session.as_mut() {
+                            sess.vm.input(Input::Destroy);
+                        }
+                        stopping = Some((now + 1500, then));
+                    }
+                    // Already stopping: the latest request wins (Exit always does).
+                    (Some(_), Some(_)) => {
+                        if let Some(st) = stopping.as_mut() {
+                            if !matches!(st.1, Then::Exit) {
+                                st.1 = then;
+                            }
+                        }
+                    }
+                }
             }
-            if !pasted.is_empty() {
-                vm.input_text(&pasted);
-            }
-            if close && close_deadline.is_none() {
-                // Let the MIDlet save its state in destroyApp, but do not wait forever.
-                vm.input(Input::Destroy);
-                close_deadline = Some(now + 1500);
-            }
-            if close_deadline.is_some_and(|d| now >= d) {
+            if quit {
                 break;
             }
-            let wake = vm.run_until(now, &mut host).map_err(|e| format!("vm error: {e}"))?;
+            let Some(sess) = session.as_mut() else {
+                if to_open.is_none() {
+                    MsgWaitForMultipleObjects(0, null(), 0, INFINITE, QS_ALLINPUT);
+                }
+                continue;
+            };
+            for i in inputs {
+                sess.vm.input(i);
+            }
+            if !pasted.is_empty() {
+                sess.vm.input_text(&pasted);
+            }
+            let wake = sess.vm.run_until(now, &mut host).map_err(|e| format!("vm error: {e}"));
+            let wake = match wake {
+                Ok(w) => w,
+                Err(e) => {
+                    message(hwnd, &format!("Game bị lỗi và phải dừng:\n{e}"), true);
+                    Wake::Exited
+                }
+            };
+            let finished = matches!(wake, Wake::Exited) || stopping.as_ref().is_some_and(|s| now >= s.0);
+            if finished {
+                session = None;
+                with_state(|s| {
+                    s.game_loaded = false;
+                    s.pixels.clear();
+                    s.held_vks.clear();
+                    s.update_title();
+                    refresh_menu(s);
+                    InvalidateRect(s.hwnd, null(), 0);
+                });
+                match stopping.take() {
+                    Some((_, Then::Open(p))) => to_open = Some(p),
+                    // The user closed the window, or the MIDlet exited by itself.
+                    Some((_, Then::Exit)) | None => break,
+                }
+                continue;
+            }
             let wait_ms = match wake {
-                Wake::Exited => break,
+                Wake::Exited => 0,
                 Wake::At(t) if t <= now => continue,
                 Wake::At(t) => t - now,
                 Wake::OnInput => u64::MAX,
             };
-            let wait_ms = match close_deadline {
-                Some(d) => wait_ms.min(d.saturating_sub(now)),
+            let wait_ms = match &stopping {
+                Some((d, _)) => wait_ms.min(d.saturating_sub(now)),
                 None => wait_ms,
             };
-            // Wake on window messages, socket news (net_event) or the VM's next deadline.
-            let mut handles = [net_event, 0];
-            let mut n = if net_event != 0 { 1 } else { 0 };
+            // Wake on window messages, socket or sound news, or the VM's next deadline.
+            let mut handles = [sess.waker, 0];
+            let mut n = if sess.waker != 0 { 1 } else { 0 };
             let mut timeout = INFINITE;
             if wait_ms != u64::MAX {
                 if timer != 0 {
@@ -796,9 +1348,20 @@ pub fn run(vm: &mut Vm, title: &str, sw: u32, sh: u32, scale: Option<u32>, net_e
         if hook != 0 {
             UnhookWindowsHookEx(hook);
         }
+        // Remember the window's place for next time (not when minimized).
+        with_state(|s| {
+            if IsIconic(s.hwnd) == 0 {
+                let mut r = RECT::default();
+                GetWindowRect(s.hwnd, &mut r);
+                s.settings.window = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
+                s.settings.save();
+            }
+            if s.ui_font != 0 {
+                DeleteObject(s.ui_font);
+            }
+        });
         DestroyWindow(hwnd);
         STATE.with(|s| *s.borrow_mut() = None);
-        DeleteObject(ui_font);
     }
     Ok(())
 }
