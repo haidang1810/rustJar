@@ -555,6 +555,9 @@ impl Vm {
         self.gc_live = self.heap.bytes;
         self.gc_next = self.config.gc_min_bytes.max(self.heap.bytes + self.heap.bytes / self.config.gc_growth_div.max(1));
         self.events = l.events.into();
+        // Found again at the next flush (object ids of the old heap mean nothing now).
+        self.screen_obj = None;
+        self.last_paint_ms = None;
         self.frame_ready = !l.frame.is_empty();
         self.frame = l.frame;
         self.out_buf.clear();

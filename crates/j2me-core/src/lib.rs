@@ -127,6 +127,11 @@ pub struct VmConfig {
     pub quantum_insns: u64,
     /// The GC runs when the heap grows past at least this many bytes (see `gc_growth_div`).
     pub gc_min_bytes: usize,
+    /// Call the displayable's paint() at most once per this many ms of game time (0: on every
+    /// repaint). For headless runs nobody watches: fewer paints, less CPU.
+    pub paint_interval_ms: u64,
+    /// Skip the pixel work of drawing on the screen (the game's paint code still runs).
+    pub skip_screen_pixels: bool,
     /// After a collection, collect again once the heap grows by live/`gc_growth_div` (and at
     /// least to `gc_min_bytes`). Smaller headroom means less garbage held between collections.
     pub gc_growth_div: usize,
@@ -162,6 +167,8 @@ impl Default for VmConfig {
             slice_insns: 1_000_000,
             quantum_insns: 1_000_000,
             gc_min_bytes: 1 << 20,
+            paint_interval_ms: 0,
+            skip_screen_pixels: false,
             gc_growth_div: 8,
             reported_heap_bytes: 32 << 20,
             epoch_ms: 0,
@@ -227,6 +234,10 @@ pub struct Vm {
     /// Loaded sounds by MMAPI player handle (shared with the platform; kept for save states).
     pub(crate) sounds: FxMap<i32, audio::Sound>,
     pub(crate) next_sound: i32,
+    /// The screen's pixel array (found at the first flush), for skip_screen_pixels.
+    pub(crate) screen_obj: Option<ObjId>,
+    /// Game time of the last paint allowed by paint_interval_ms.
+    pub(crate) last_paint_ms: Option<u64>,
     /// Main attributes of the jar manifest, read on first use.
     pub(crate) manifest: Option<Vec<(String, String)>>,
     pub(crate) prof: Option<Box<Profile>>,
@@ -289,6 +300,8 @@ impl Vm {
             font_cache: FxMap::default(),
             sounds: FxMap::default(),
             next_sound: 1,
+            screen_obj: None,
+            last_paint_ms: None,
             manifest: None,
             prof: None,
             string_class_id: None,
@@ -494,6 +507,13 @@ impl Vm {
 ",
             k[0][0], k[0][1] / 1024, k[1][0], k[1][1] / 1024, k[2][0], k[2][1] / 1024, k[3][0], k[3][1] / 1024, top.join(" ")
         )
+    }
+
+    /// Rendering for whoever watches: paint at most every `paint_interval_ms` (0: always), and
+    /// optionally skip the pixel work on the screen. Can change while the game runs.
+    pub fn set_render(&mut self, paint_interval_ms: u64, skip_screen_pixels: bool) {
+        self.config.paint_interval_ms = paint_interval_ms;
+        self.config.skip_screen_pixels = skip_screen_pixels;
     }
 
     pub fn profile_report(&self) -> String {

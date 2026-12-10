@@ -25,6 +25,7 @@ pub(crate) static NATIVES: &[(&str, &str, &str, NativeFn)] = &[
     (D, "nextEvent0", "([I)Z", display_next_event),
     (D, "waitEvent0", "()V", display_wait_event),
     (D, "flush0", "([I)V", display_flush),
+    (D, "paintAllowed0", "()Z", display_paint_allowed),
     (G, "fill0", "([IIIIIIIIIII)V", g_fill),
     (G, "line0", "([IIIIIIIIIIII)V", g_line),
     (G, "tri0", "([IIIIIIIIIIIII)V", g_tri),
@@ -100,8 +101,21 @@ fn display_wait_event(vm: &mut Vm, t: &mut Thread, _: &[Value]) -> R {
     Ok(None)
 }
 
+fn display_paint_allowed(vm: &mut Vm, _: &mut Thread, _: &[Value]) -> R {
+    let iv = vm.config.paint_interval_ms;
+    let ok = iv == 0 || vm.last_paint_ms.is_none_or(|t| vm.now_ms >= t + iv || vm.now_ms < t);
+    if ok {
+        vm.last_paint_ms = Some(vm.now_ms);
+    }
+    Ok(Some(Value::Int(ok as i32)))
+}
+
 fn display_flush(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let o = obj(vm, a[0])?;
+    vm.screen_obj = Some(o);
+    if vm.config.skip_screen_pixels {
+        return Ok(None);
+    }
     let ObjKind::ArrI(px) = &vm.heap.get(o).kind else { return bad("flush0 needs int[]") };
     vm.frame.clear();
     vm.frame.extend(px.iter().map(|&p| p as u32 | 0xFF00_0000));
@@ -178,6 +192,9 @@ impl Target {
 
 /// Run `f` on the target of a Graphics native and put the pixels back, even on error.
 fn draw(vm: &mut Vm, a: &[Value], f: impl FnOnce(&mut Vm, &mut Target) -> JResult<()>) -> R {
+    if vm.config.skip_screen_pixels && vm.screen_obj.is_some() && a[0].as_ref()? == vm.screen_obj {
+        return Ok(None);
+    }
     let mut t = Target::take(vm, a)?;
     let r = f(vm, &mut t);
     t.restore(vm);

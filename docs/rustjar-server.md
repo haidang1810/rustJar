@@ -33,6 +33,9 @@ rustjar-server run [tùy chọn] game.jar
   --tap x,y@ms      bấm vào màn hình tại thời điểm ms (lặp lại được)
   --key mã@ms       bấm phím (mã MIDP, ví dụ -5 là OK)
   --type chữ@ms     gõ chữ
+  --paint-fps N     chỉ gọi paint() của game tối đa N lần / giây (tiết kiệm CPU khi không ai xem;
+                    ảnh chụp cũ tối đa 1/N giây)
+  --draw none       bỏ phần tô pixel lên màn hình (ảnh chụp không cập nhật)
   --size WxH        kích thước màn hình (mặc định 240x320)
   --midlet LỚP      chọn MIDlet (mặc định: MIDlet-1 trong manifest)
 ```
@@ -83,6 +86,18 @@ systemctl daemon-reload && systemctl enable --now rustjar-acc1
 ```
 
 Chạy dưới cùng người dùng (ví dụ root) với người dùng gọi `rustjar-ctl`: danh sách giả lập nằm trong thư mục dữ liệu của người dùng đó (`~/.local/share/rustjar/instances`).
+
+### Tiết kiệm CPU khi treo game
+
+Không ai xem màn hình thì không cần vẽ 28 khung / giây. Đo trên VPS (Hải Tặc offline, cùng save, 120 giây thời gian game):
+
+| Chế độ | Đánh nhau liên tục | Treo đứng yên |
+|---|---|---|
+| Mặc định | 47 s CPU | 35 s CPU |
+| `--paint-fps 5` | 26,6 s (−43%) | 23,7 s (−33%) |
+| `--paint-fps 1 --draw none` | 26 s (−45%) | 22,3 s (−37%) |
+
+`--paint-fps 5` là đủ: thấp hơn nữa không bớt thêm, phần còn lại là logic của game. Game vẫn chạy đúng (Hải Tặc không tính logic trong lúc vẽ); game nào tính logic trong `paint()` có thể chạy chậm đi ở chế độ này.
 
 ## Test hàng loạt: `compat`
 

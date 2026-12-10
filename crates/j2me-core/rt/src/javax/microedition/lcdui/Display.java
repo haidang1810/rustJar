@@ -138,7 +138,7 @@ public class Display {
     static void paintNow() {
         repaintPending = false;
         Displayable d = current;
-        if (d == null || d != shown) {
+        if (d == null || d != shown || !paintAllowed0()) {
             return;
         }
         Graphics g = screenG;
@@ -162,4 +162,7 @@ public class Display {
     static native void waitEvent0();
 
     static native void flush0(int[] screen);
+
+    /** False when the host limits paints (nobody watches a headless run). */
+    static native boolean paintAllowed0();
 }

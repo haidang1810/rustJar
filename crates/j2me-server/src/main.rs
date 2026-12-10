@@ -18,6 +18,9 @@ fn usage() -> ! {
     eprintln!(
         "usage: rustjar-server run [options] <game.jar>
          --size WxH        screen size (default 240x320)
+         --paint-fps N     paint the screen at most N times per second (saves CPU when nobody
+                           watches; screenshots are then up to 1/N s old)
+         --draw none       skip the pixel work of screen drawing (screenshots become stale)
          --midlet <class>  MIDlet class (default: MIDlet-1 of the manifest)
          --ms N            stop after N ms (default: when the MIDlet exits)
          --shot out.png    save the last frame there (and periodic ones as out_001.png ...)
@@ -73,6 +76,11 @@ fn run(args: &[String]) {
             "--realtime" => realtime = true,
             "--stdin" => stdin = true,
             "--ctl" => ctl = true,
+            "--paint-fps" => {
+                let fps: u64 = val().parse().unwrap_or_else(|_| usage());
+                config.paint_interval_ms = if fps == 0 { 0 } else { 1000 / fps };
+            }
+            "--draw" => config.skip_screen_pixels = val() == "none",
             "--saves" => saves = Some(PathBuf::from(val())),
             "--tap" | "--key" | "--type" => {
                 let v = val();
