@@ -78,7 +78,7 @@ fn run(args: &[String]) {
             "--ctl" => ctl = true,
             "--paint-fps" => {
                 let fps: u64 = val().parse().unwrap_or_else(|_| usage());
-                config.paint_interval_ms = if fps == 0 { 0 } else { 1000 / fps };
+                config.paint_interval_ms = 1000u64.checked_div(fps).unwrap_or(0);
             }
             "--draw" => config.skip_screen_pixels = val() == "none",
             "--saves" => saves = Some(PathBuf::from(val())),
