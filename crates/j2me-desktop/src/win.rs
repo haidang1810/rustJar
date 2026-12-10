@@ -641,7 +641,7 @@ struct WinHost;
 
 impl Host for WinHost {
     fn console(&mut self, stream: ConsoleStream, text: &str) {
-        crate::print_console(stream, text);
+        j2me_host::print_console(stream, text);
     }
     fn frame(&mut self, argb: &[u32], width: u32, height: u32) {
         with_state(|s| {

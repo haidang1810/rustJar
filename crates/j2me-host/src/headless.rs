@@ -1,0 +1,182 @@
+//! Headless runs: a MIDlet on a virtual (or the real) clock, fed by a script of timed inputs
+//! and/or live commands, saving frames as PNG files.
+
+use std::sync::mpsc::Receiver;
+
+use j2me_core::{ConsoleStream, Host, Input, Vm, Wake};
+
+/// One scripted input at a time in milliseconds.
+pub struct Scripted {
+    pub at_ms: u64,
+    pub input: Input,
+}
+
+/// Parse "x,y@ms" (tap: press and release), "key:code@ms" or "text:chars@ms".
+pub fn parse_script(spec: &str) -> Result<Vec<Scripted>, String> {
+    let (what, at) = spec.rsplit_once('@').ok_or_else(|| format!("bad input {spec:?}: missing @ms"))?;
+    let at_ms: u64 = at.parse().map_err(|_| format!("bad time in {spec:?}"))?;
+    let inputs = parse_inputs(what)?;
+    Ok(inputs.into_iter().map(|(dt, input)| Scripted { at_ms: at_ms + dt, input }).collect())
+}
+
+/// Inputs for "x,y" (tap), "key:code" or "text:chars", each with its delay in ms.
+pub fn parse_inputs(what: &str) -> Result<Vec<(u64, Input)>, String> {
+    if let Some(text) = what.strip_prefix("text:") {
+        return Ok(text.encode_utf16().map(|c| (0, Input::Char(c))).collect());
+    }
+    if let Some(code) = what.strip_prefix("key:") {
+        let k: i32 = code.trim().parse().map_err(|_| format!("bad key {code:?}"))?;
+        return Ok(vec![(0, Input::KeyPressed(k)), (50, Input::KeyReleased(k))]);
+    }
+    let (x, y) = what.split_once(',').ok_or_else(|| format!("bad tap {what:?}"))?;
+    let (x, y): (i32, i32) = (x.trim().parse().map_err(|_| "bad x")?, y.trim().parse().map_err(|_| "bad y")?);
+    Ok(vec![(0, Input::PointerPressed(x, y)), (50, Input::PointerReleased(x, y))])
+}
+
+/// A live command (from stdin, for example).
+pub enum Command {
+    /// Inputs with their delays from now.
+    Inputs(Vec<(u64, Input)>),
+    /// Save the current frame.
+    Shot(String),
+    Quit,
+}
+
+pub struct Options {
+    /// Stop after this much time (u64::MAX: until the MIDlet exits or Quit).
+    pub run_ms: u64,
+    /// Final screenshot (and the name pattern for periodic ones).
+    pub out: Option<String>,
+    /// Save a frame every `every_ms` (0: never).
+    pub every_ms: u64,
+    /// Follow the wall clock (network games) instead of jumping between wake-up times.
+    pub realtime: bool,
+}
+
+/// What a run produced.
+pub struct Outcome {
+    pub ms: u64,
+    pub frames: u64,
+    pub exited: bool,
+}
+
+struct FrameHost {
+    frame: Vec<u32>,
+    width: u32,
+    height: u32,
+    frames: u64,
+}
+
+impl Host for FrameHost {
+    fn console(&mut self, stream: ConsoleStream, text: &str) {
+        crate::print_console(stream, text);
+    }
+    fn frame(&mut self, argb: &[u32], width: u32, height: u32) {
+        self.frame.clear();
+        self.frame.extend_from_slice(argb);
+        self.width = width;
+        self.height = height;
+        self.frames += 1;
+    }
+}
+
+impl FrameHost {
+    fn save(&self, path: &str) -> Result<(), String> {
+        if self.frame.is_empty() {
+            return Err("no frame was painted".into());
+        }
+        crate::png::write(path, &self.frame, self.width, self.height)
+    }
+}
+
+/// Run the VM. `on_tick(vm, now)` is called after every time slice (for statistics).
+pub fn run(
+    vm: &mut Vm,
+    opts: &Options,
+    mut script: Vec<Scripted>,
+    live: Option<&Receiver<Command>>,
+    on_tick: &mut dyn FnMut(&Vm, u64),
+) -> Result<Outcome, String> {
+    script.sort_by_key(|s| s.at_ms);
+    let mut pending: std::collections::VecDeque<Scripted> = script.into();
+    let mut host = FrameHost { frame: Vec::new(), width: 0, height: 0, frames: 0 };
+    let mut now = 0u64;
+    let mut next_shot = if opts.every_ms > 0 { opts.every_ms } else { u64::MAX };
+    let mut shot_n = 0;
+    let mut exited = false;
+    let wall = std::time::Instant::now();
+    'run: while now < opts.run_ms {
+        if let Some(rx) = live {
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    Command::Inputs(list) => {
+                        for (dt, input) in list {
+                            let s = Scripted { at_ms: now + dt, input };
+                            let i = pending.partition_point(|p| p.at_ms <= s.at_ms);
+                            pending.insert(i, s);
+                        }
+                    }
+                    Command::Shot(path) => match host.save(&path) {
+                        Ok(()) => eprintln!("[shot] saved {path}"),
+                        Err(e) => eprintln!("[shot] {path}: {e}"),
+                    },
+                    Command::Quit => break 'run,
+                }
+            }
+        }
+        while pending.front().is_some_and(|s| s.at_ms <= now) {
+            vm.input(pending.pop_front().unwrap().input);
+        }
+        let wake = vm.run_until(now, &mut host).map_err(|e| format!("vm error at {now} ms: {e}"))?;
+        if now >= next_shot && !host.frame.is_empty() {
+            if let Some(out) = &opts.out {
+                shot_n += 1;
+                host.save(&numbered(out, shot_n))?;
+            }
+            next_shot += opts.every_ms;
+        }
+        on_tick(vm, now);
+        let next_input = pending.front().map(|s| s.at_ms).unwrap_or(u64::MAX);
+        let target = match wake {
+            Wake::Exited => {
+                exited = true;
+                break;
+            }
+            Wake::At(t) => t,
+            Wake::OnInput => u64::MAX,
+        };
+        let target = target.min(next_input).min(next_shot).min(opts.run_ms);
+        if opts.realtime || live.is_some() {
+            // Sleep until the target, but poll often: sockets and commands arrive meanwhile.
+            let real = wall.elapsed().as_millis() as u64;
+            if target > real {
+                std::thread::sleep(std::time::Duration::from_millis((target - real).min(10)));
+            }
+            now = wall.elapsed().as_millis() as u64;
+        } else {
+            now = target.max(now + 1);
+        }
+    }
+    let st = vm.stats();
+    eprintln!(
+        "[shot] {now} virtual ms in {} ms, {} frames, {} insns, {} classes, {} objects, heap {} KB, {} GCs",
+        wall.elapsed().as_millis(),
+        host.frames,
+        st.insns,
+        st.classes,
+        st.objects,
+        st.heap_bytes / 1024,
+        st.gc_count
+    );
+    if let Some(out) = &opts.out {
+        host.save(out)?;
+    }
+    Ok(Outcome { ms: now, frames: host.frames, exited })
+}
+
+fn numbered(out: &str, n: u32) -> String {
+    match out.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}_{n:03}.{ext}"),
+        None => format!("{out}_{n:03}"),
+    }
+}

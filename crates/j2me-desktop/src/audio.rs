@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use j2me_core::audio::{Midi, Pcm, Sound};
 
-use crate::net::Waker;
+use j2me_host::Waker;
 
 /// Output format of the PCM mixer.
 const OUT_RATE: u32 = 44_100;

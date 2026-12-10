@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/j2me-core", "crates/j2me-desktop"]
+members = ["crates/j2me-core", "crates/j2me-host", "crates/j2me-desktop", "crates/j2me-server"]
 
 [workspace.package]
 edition = "2021"

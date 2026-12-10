@@ -20,7 +20,23 @@ name = "j2me-desktop"
 version = "0.1.0"
 dependencies = [
  "j2me-core",
+ "j2me-host",
+]
+
+[[package]]
+name = "j2me-host"
+version = "0.1.0"
+dependencies = [
+ "j2me-core",
  "miniz_oxide",
+]
+
+[[package]]
+name = "j2me-server"
+version = "0.1.0"
+dependencies = [
+ "j2me-core",
+ "j2me-host",
 ]
 
 [[package]]

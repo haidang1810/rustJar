@@ -1,0 +1,14 @@
+[package]
+name = "j2me-server"
+description = "Headless J2ME emulator: runs MIDlets without a window, saves frames, tests jars in bulk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "j2me-server"
+path = "src/main.rs"
+
+[dependencies]
+j2me-core = { path = "../j2me-core" }
+j2me-host = { path = "../j2me-host" }

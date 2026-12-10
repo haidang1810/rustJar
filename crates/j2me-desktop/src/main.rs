@@ -6,42 +6,15 @@
 //! - `--analyze`: report the APIs a jar needs that the VM lacks.
 
 mod audio;
-mod net;
 mod platform;
-mod shot;
 #[cfg(windows)]
 mod win;
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use j2me_core::{ClassPath, ClassSource, ConsoleStream, Host, Jar, Storage, Vm, VmConfig, Wake};
-
-/// A jar read from disk on demand: only its directory stays in memory.
-struct FileStorage {
-    file: std::fs::File,
-    len: u64,
-}
-
-impl Storage for FileStorage {
-    fn len(&self) -> u64 {
-        self.len
-    }
-    fn read_at(&self, off: u64, buf: &mut [u8]) -> bool {
-        let mut done = 0;
-        while done < buf.len() {
-            #[cfg(windows)]
-            let r = std::os::windows::fs::FileExt::seek_read(&self.file, &mut buf[done..], off + done as u64);
-            #[cfg(unix)]
-            let r = std::os::unix::fs::FileExt::read_at(&self.file, &mut buf[done..], off + done as u64);
-            match r {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => done += n,
-            }
-        }
-        true
-    }
-}
+use j2me_core::{ClassSource, ConsoleStream, Host, Vm, VmConfig, Wake};
+use j2me_host::{epoch_ms, headless, open_classpath, open_jar};
 
 /// Peak working set and peak private bytes of this process, in KB (Windows only).
 #[cfg(windows)]
@@ -123,25 +96,6 @@ fn print_peak_memory() {
     }
 }
 
-fn open_jar(path: &std::path::Path) -> Result<Jar, String> {
-    let name = path.display();
-    let file = std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
-    let len = file.metadata().map_err(|e| format!("{name}: {e}"))?.len();
-    Jar::new(Box::new(FileStorage { file, len })).map_err(|e| format!("{name}: {e}"))
-}
-
-struct DirSource(PathBuf);
-
-impl ClassSource for DirSource {
-    fn read(&self, path: &str) -> Option<Vec<u8>> {
-        let rel = path.trim_start_matches('/');
-        if rel.split('/').any(|p| p == "..") {
-            return None;
-        }
-        std::fs::read(self.0.join(rel)).ok()
-    }
-}
-
 struct RcSource<T>(std::rc::Rc<T>);
 
 impl<T: ClassSource> ClassSource for RcSource<T> {
@@ -150,37 +104,12 @@ impl<T: ClassSource> ClassSource for RcSource<T> {
     }
 }
 
-pub(crate) fn print_console(stream: ConsoleStream, text: &str) {
-    use std::io::Write;
-    match stream {
-        ConsoleStream::Out => {
-            let _ = std::io::stdout().write_all(text.as_bytes());
-        }
-        ConsoleStream::Err => {
-            let _ = std::io::stderr().write_all(text.as_bytes());
-        }
-    }
-}
-
 struct ConsoleHost;
 
 impl Host for ConsoleHost {
     fn console(&mut self, stream: ConsoleStream, text: &str) {
-        print_console(stream, text);
+        j2me_host::print_console(stream, text);
     }
-}
-
-fn open_classpath(spec: &str) -> Result<ClassPath, String> {
-    let mut sources: Vec<Box<dyn ClassSource>> = Vec::new();
-    for part in spec.split(';').filter(|p| !p.is_empty()) {
-        let p = PathBuf::from(part);
-        if p.is_dir() {
-            sources.push(Box::new(DirSource(p)));
-        } else {
-            sources.push(Box::new(open_jar(&p)?));
-        }
-    }
-    Ok(ClassPath(sources))
 }
 
 fn usage() -> ! {
@@ -206,13 +135,6 @@ options: --size WxH        screen size (default 240x320)
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(1)
-}
-
-fn epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// `j2me-emu [options] game.jar`
@@ -261,7 +183,7 @@ fn run_midlet(args: &[String]) {
                     "--type" => format!("text:{v}"),
                     _ => v,
                 };
-                script.extend(shot::parse_script(&spec).unwrap_or_else(|e| fail(e)));
+                script.extend(headless::parse_script(&spec).unwrap_or_else(|e| fail(e)));
             }
             s if s.starts_with("--") => usage(),
             _ => jar = Some(a.clone()),
@@ -272,19 +194,8 @@ fn run_midlet(args: &[String]) {
     }
     let jar_path = PathBuf::from(jar.unwrap_or_else(|| usage()));
     let jar = open_jar(&jar_path).unwrap_or_else(|e| fail(e));
-    let has_midlet_entry =
-        jar.read("META-INF/MANIFEST.MF").is_some_and(|m| String::from_utf8_lossy(&m).contains("MIDlet-1"));
-    if midlet.is_none() && !has_midlet_entry {
-        // No manifest entry: look for the MIDlet class.
-        let mut names: Vec<String> = jar.names().filter(|n| n.ends_with(".class")).map(String::from).collect();
-        names.sort();
-        match j2me_core::find_midlets(&jar, &names).first() {
-            Some(c) => {
-                eprintln!("no MIDlet-1 in the manifest; starting {c}");
-                midlet = Some(c.clone());
-            }
-            None => fail("no MIDlet class found in the jar"),
-        }
+    if midlet.is_none() {
+        midlet = j2me_host::pick_midlet(&jar).unwrap_or_else(|e| fail(e));
     }
     let (sw, sh) = (config.screen_width, config.screen_height);
     let mut vm = Vm::new(Box::new(jar), config);
@@ -292,7 +203,7 @@ fn run_midlet(args: &[String]) {
     let plat = if shot.is_some() && real_saves {
         platform::DesktopPlatform::snapshot(&game)
     } else if shot.is_some() {
-        platform::DesktopPlatform::with_dir(None)
+        platform::DesktopPlatform::in_memory()
     } else {
         platform::DesktopPlatform::new(&game)
     };
@@ -306,7 +217,27 @@ fn run_midlet(args: &[String]) {
     }
     match shot {
         Some(out) => {
-            if let Err(e) = shot::run(&mut vm, run_ms, script, &out, every, realtime) {
+            let opts = headless::Options { run_ms, out: Some(out), every_ms: every, realtime };
+            let profile = std::env::var_os("J2ME_PROFILE").is_some();
+            let mut next_mem = 0u64;
+            let mut mem_report = |vm: &Vm, now: u64| {
+                if !profile || now < next_mem {
+                    return;
+                }
+                next_mem += 5000;
+                trim_memory();
+                if let Some((_, _, ws, private)) = peak_memory_kb() {
+                    let st = vm.stats();
+                    eprintln!(
+                        "[mem] t={now} ms private {private} KB ws {ws} KB | rust live {} KB | java heap {} KB, {} objects, {} classes",
+                        LIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed) / 1024,
+                        st.heap_bytes / 1024,
+                        st.objects,
+                        st.classes
+                    );
+                }
+            };
+            if let Err(e) = headless::run(&mut vm, &opts, script, None, &mut mem_report) {
                 fail(e);
             }
             eprint!("{}", vm.profile_report());

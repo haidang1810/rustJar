@@ -11,4 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 j2me-core = { path = "../j2me-core" }
-miniz_oxide = "0.8"
+j2me-host = { path = "../j2me-host" }

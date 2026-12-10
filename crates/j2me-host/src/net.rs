@@ -21,6 +21,12 @@ extern "system" {
     fn SetEvent(h: isize) -> i32;
 }
 
+impl Default for Waker {
+    fn default() -> Self {
+        Waker::new()
+    }
+}
+
 impl Waker {
     pub fn new() -> Waker {
         #[cfg(windows)]

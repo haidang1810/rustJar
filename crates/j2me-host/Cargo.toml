@@ -1,0 +1,10 @@
+[package]
+name = "j2me-host"
+description = "Portable host services for the J2ME emulator: jar files, record stores, TCP, PNG, headless runs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+j2me-core = { path = "../j2me-core" }
+miniz_oxide = "0.8"
