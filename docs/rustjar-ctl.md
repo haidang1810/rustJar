@@ -34,7 +34,7 @@ Tọa độ là **pixel của màn hình game** (240x320 mặc định), không 
 | `key PHÍM` | Bấm rồi nhả một phím |
 | `keydown PHÍM` / `keyup PHÍM` | Giữ / nhả phím (ví dụ giữ để nhân vật đi liên tục) |
 | `longpress PHÍM MS` | Giữ phím MS mili giây (có lặp phím như điện thoại: sau 500 ms, mỗi 100 ms) |
-| `type CHỮ` | Gõ chữ vào ô nhập đang mở (phần còn lại của dòng, có thể có dấu cách) |
+| `type CHỮ` | Gõ chữ vào ô nhập đang mở (phần còn lại của dòng sau một dấu cách, giữ nguyên cả dấu cách đầu / cuối) |
 | `screencap FILE.png` | Chụp màn hình game ra PNG (`-` để ghi ra stdout) |
 | `frame SEQ` | Cho việc truyền hình: nếu màn hình đã đổi kể từ khung số SEQ thì trả 8 byte số thứ tự khung mới (little-endian) + PNG; chưa đổi thì trả rỗng. Bắt đầu với `frame 0` |
 | `render FPS` | Vẽ tối đa FPS lần / giây (0: mọi khung). Không ai xem thì để thấp (ví dụ 5) cho đỡ CPU, có người xem thì `render 0` |

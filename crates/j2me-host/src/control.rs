@@ -101,6 +101,14 @@ fn key_code(s: &str) -> Result<i32, String> {
 
 /// Parse one command line.
 pub fn parse(line: &str) -> Result<Cmd, String> {
+    // `type TEXT`: the text is taken verbatim after one separator, so a lone space (or
+    // leading / trailing spaces) typed by a remote client is not lost.
+    let raw = line.trim_start();
+    if let Some((word, rest)) = raw.split_once([' ', '\t']) {
+        if word.eq_ignore_ascii_case("type") || word.eq_ignore_ascii_case("text") {
+            return Ok(Cmd::Type(rest.trim_end_matches(['\r', '\n']).to_string()));
+        }
+    }
     let line = line.trim();
     let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let rest = rest.trim();
@@ -687,6 +695,9 @@ mod tests {
         assert_eq!(parse("key 5"), Ok(Cmd::Key(b'5' as i32)));
         assert_eq!(parse("longpress up 1200"), Ok(Cmd::LongPress(keys::UP, 1200)));
         assert_eq!(parse("type xin chao"), Ok(Cmd::Type("xin chao".into())));
+        assert_eq!(parse("type  "), Ok(Cmd::Type(" ".into())));
+        assert_eq!(parse("type a b "), Ok(Cmd::Type("a b ".into())));
+        assert_eq!(parse("TEXT x"), Ok(Cmd::Type("x".into())));
         assert_eq!(parse("loadstate latest"), Ok(Cmd::LoadState(None)));
         assert_eq!(parse("rms pull Hải tặc"), Ok(Cmd::RmsPull("Hải tặc".into())));
         assert_eq!(parse("speed 2x"), Ok(Cmd::Speed(2.0)));
