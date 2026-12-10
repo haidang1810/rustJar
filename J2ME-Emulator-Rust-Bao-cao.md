@@ -1,5 +1,7 @@
 # Giả lập J2ME bằng Rust — Báo cáo tổng hợp hướng làm
 
+> Dự án mang tên **rustJar**. Tài liệu sử dụng và phát triển hiện tại: [README](README.md) và thư mục [docs](docs/). File này là báo cáo thiết kế ban đầu và nhật ký tiến độ.
+
 ## 1. Mục tiêu
 
 Viết lại một trình giả lập J2ME (chạy file `.jar` / `.jad` của điện thoại đời cũ) bằng Rust, thay cho MicroEmulator, với các yêu cầu:
@@ -458,4 +460,21 @@ Việc tiếp theo:
 - **Thư viện:** `readUTF`/`writeUTF` và phần giải/mã UTF-8 làm bằng native, đọc thẳng từ `ByteArrayInputStream`; `drawImage`/`drawRegion` tính anchor và kiểm tra trong native.
 
 Nhận xét: 26% lệnh ở cảnh này nằm trong `DataInputStream`/`DataOutputStream` **riêng của bản mod** (engine offline đóng gói và đọc lại gói tin liên tục). Sửa trong mod (dùng lớp `java.io` có sẵn) sẽ giảm thêm nhiều CPU. Hướng tiếp cho trình thông dịch: quickening (ghi kết quả resolve vào lệnh), inline cache cho gọi interface.
+
+### Sau giai đoạn 3 (10/12/2026)
+
+| Việc | Kết quả |
+|---|---|
+| Mạng (socket, http) | Ngọc Rồng / Hải Tặc online đăng nhập và chơi được |
+| Form, TextField, ChoiceGroup, nhập chữ thô (bỏ qua Unikey), dán chữ | Tạo nhân vật đúng tên |
+| API Java SE thường gặp, reflection cơ bản | Game build bằng JDK desktop (haitacgenz) chạy được |
+| Giảm RAM (bỏ code không dùng, hằng số 8 byte, field 32 bit, ô object 24 byte, Segment Heap, GC dày hơn) | Game online ~20,6 MB → ~14,7 MB |
+| Âm thanh (WAV, MIDI, tone) | Phát qua waveOut / midiOut, chỉ mở thiết bị khi có tiếng |
+| `lcdui.game` | Theo spec MIDP (MicroEmulator làm sai phần xoay sprite) |
+| Bản headless `rustjar-server` | Linux liên kết tĩnh 1,4 MB; VPS: ~15 MB / game, 5 game CPU 2–4% |
+| Giao diện | Menu, mở / kéo thả jar, cửa sổ co giãn, phím ảo to và tắt được, tạm dừng, tốc độ x0.5–x8 |
+| Save state | Lưu / tải toàn bộ máy ảo từ menu; test lưu / tải hàng trăm lần vẫn khớp JVM |
+| `rustjar-ctl` | Điều khiển kiểu adb cho bot, cả cửa sổ lẫn máy chủ |
+
+Chưa làm: bản cửa sổ Linux (X11), `https://`, font cho bản server. Không làm: Nokia UI API.
 
