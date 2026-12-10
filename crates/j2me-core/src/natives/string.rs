@@ -48,7 +48,7 @@ fn byte_array(vm: &mut Vm, r: Ref) -> JResult<Vec<u8>> {
     }
 }
 
-fn sioobe(vm: &mut Vm, i: i32) -> crate::value::Flow {
+pub(crate) fn sioobe(vm: &mut Vm, i: i32) -> crate::value::Flow {
     vm.throw("java/lang/StringIndexOutOfBoundsException", Some(&format!("String index out of range: {i}")))
 }
 

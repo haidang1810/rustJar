@@ -79,6 +79,13 @@ pub enum ArrayElem {
     Ref(ClassId),
 }
 
+/// Methods the interpreter runs inline (hot in string-heavy game code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intrinsic {
+    StrCharAt,
+    StrLength,
+}
+
 /// Resolved constant pool entries, filled lazily.
 #[derive(Clone, Copy, Debug)]
 pub enum Resolved {
@@ -95,6 +102,8 @@ pub enum Resolved {
     Virtual(u16, u16),
     /// invokevirtual/invokeinterface by selector lookup, argument count (with `this`)
     BySelector(SelectorId, u16),
+    /// invokevirtual of a String method handled inline by the interpreter (no native call).
+    Intrinsic(Intrinsic),
     String(ObjId),
 }
 
@@ -728,7 +737,10 @@ impl Vm {
     /// Resolve a method ref for invokevirtual / invokeinterface.
     pub(crate) fn resolve_virtual(&mut self, ctx: ClassId, idx: u16) -> Result<Resolved, VmError> {
         match self.class(ctx).resolved_at(idx) {
-            Some(r @ Resolved::Virtual(..)) | Some(r @ Resolved::BySelector(..)) | Some(r @ Resolved::Direct(_)) => {
+            Some(r @ Resolved::Virtual(..))
+            | Some(r @ Resolved::BySelector(..))
+            | Some(r @ Resolved::Direct(_))
+            | Some(r @ Resolved::Intrinsic(_)) => {
                 return Ok(*r)
             }
             _ => {}
@@ -739,7 +751,11 @@ impl Vm {
         let sel = self.selector(&name, &desc);
         let n_args = classfile::parse_method_desc(&desc)?.params.len() as u16 + 1;
         let cl = self.class(c);
-        let r = if cl.is_interface() {
+        let r = if &*cl.name == "java/lang/String" && name == "charAt" && desc == "(I)C" {
+            Resolved::Intrinsic(Intrinsic::StrCharAt)
+        } else if &*cl.name == "java/lang/String" && name == "length" && desc == "()I" {
+            Resolved::Intrinsic(Intrinsic::StrLength)
+        } else if cl.is_interface() {
             Resolved::BySelector(sel, n_args)
         } else if let Some(&i) = cl.vtable_map.get(&sel) {
             Resolved::Virtual(i, n_args)

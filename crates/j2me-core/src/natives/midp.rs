@@ -722,7 +722,7 @@ fn image_compact(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
 
 fn image_load(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
     let name = vm.rust_string(a[0].as_ref()?)?;
-    let Some(data) = vm.source.read(name.trim_start_matches('/')) else { return Ok(Some(Value::NULL)) };
+    let Some(data) = vm.read_resource(name.trim_start_matches('/')) else { return Ok(Some(Value::NULL)) };
     make_image(vm, t, &data)
 }
 

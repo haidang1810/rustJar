@@ -216,7 +216,7 @@ fn class_get_resource(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
             None => name,
         },
     };
-    let Some(bytes) = vm.source.read(&path) else { return Ok(Some(Value::Ref(None))) };
+    let Some(bytes) = vm.read_resource(&path) else { return Ok(Some(Value::Ref(None))) };
     let arr = vm.new_byte_array(&bytes)?;
     drop(bytes);
     let s = vm.new_object(t, "java/io/ByteArrayInputStream", "([B)V", &[Value::Ref(Some(arr))])?;

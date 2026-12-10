@@ -1264,6 +1264,29 @@ impl Vm {
                             }
                         }
                     }
+                    Resolved::Intrinsic(k) => {
+                        match k {
+                            crate::class::Intrinsic::StrLength => {
+                                let s = null_check!(t.pop_r()?);
+                                let n = match &self.heap.get(s).kind {
+                                    ObjKind::Str(js) => js.len(),
+                                    _ => return bad("String.length on a non-string"),
+                                };
+                                t.push(Value::Int(n as i32));
+                            }
+                            crate::class::Intrinsic::StrCharAt => {
+                                let i = t.pop_i()?;
+                                let s = null_check!(t.pop_r()?);
+                                let c = match &self.heap.get(s).kind {
+                                    ObjKind::Str(js) if i >= 0 && (i as usize) < js.len() => js.at(i as usize),
+                                    ObjKind::Str(_) => return Err(crate::natives::string::sioobe(self, i)),
+                                    _ => return bad("String.charAt on a non-string"),
+                                };
+                                t.push(Value::Int(c as i32));
+                            }
+                        }
+                        return Ok(());
+                    }
                     _ => return bad("bad virtual resolution"),
                 };
                 self.invoke(t, m)?;

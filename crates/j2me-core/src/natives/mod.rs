@@ -4,7 +4,7 @@ mod lang;
 pub(crate) mod media;
 mod midp;
 mod rt;
-mod string;
+pub(crate) mod string;
 
 use crate::class::{AllocKind, ClassDef, ClassId, MethodBody};
 use crate::classfile::{ACC_PUBLIC, ACC_STATIC};

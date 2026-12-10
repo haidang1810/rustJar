@@ -235,6 +235,10 @@ pub struct Vm {
     pub(crate) frame_ready: bool,
     pub(crate) glyphs: FxMap<(i32, u16), Glyph>,
     pub(crate) font_cache: FxMap<i32, (i32, i32)>,
+    /// Resources read from the jar, most recent last, and their total size (games read the
+    /// same files again and again; each read used to inflate them anew).
+    pub(crate) resources: std::collections::VecDeque<(Box<str>, std::rc::Rc<[u8]>)>,
+    pub(crate) resources_bytes: usize,
     /// Loaded sounds by MMAPI player handle (shared with the platform; kept for save states).
     pub(crate) sounds: FxMap<i32, audio::Sound>,
     pub(crate) next_sound: i32,
@@ -303,6 +307,8 @@ impl Vm {
             glyphs: FxMap::default(),
             font_cache: FxMap::default(),
             sounds: FxMap::default(),
+            resources: Default::default(),
+            resources_bytes: 0,
             next_sound: 1,
             screen_obj: None,
             last_paint_ms: None,
@@ -511,6 +517,28 @@ impl Vm {
 ",
             k[0][0], k[0][1] / 1024, k[1][0], k[1][1] / 1024, k[2][0], k[2][1] / 1024, k[3][0], k[3][1] / 1024, top.join(" ")
         )
+    }
+
+    /// A resource of the game jar (path without a leading '/'), through a small cache.
+    pub(crate) fn read_resource(&mut self, path: &str) -> Option<std::rc::Rc<[u8]>> {
+        const MAX_TOTAL: usize = 8 << 20;
+        const MAX_ONE: usize = 1 << 20;
+        if let Some(i) = self.resources.iter().position(|(p, _)| &**p == path) {
+            let e = self.resources.remove(i).expect("present");
+            let data = e.1.clone();
+            self.resources.push_back(e);
+            return Some(data);
+        }
+        let data: std::rc::Rc<[u8]> = self.source.read(path)?.into();
+        if data.len() <= MAX_ONE {
+            self.resources_bytes += data.len();
+            self.resources.push_back((path.into(), data.clone()));
+            while self.resources_bytes > MAX_TOTAL {
+                let Some((_, old)) = self.resources.pop_front() else { break };
+                self.resources_bytes -= old.len();
+            }
+        }
+        Some(data)
     }
 
     /// Rendering for whoever watches: paint at most every `paint_interval_ms` (0: always), and
