@@ -454,6 +454,12 @@ impl Vm {
                     return Ok(Exec::Yield);
                 }
             }
+            // Common simple instructions run in a tight loop; anything else (or anything unusual,
+            // like a null or an index out of range) goes through `step`, which also raises the
+            // exceptions.
+            if self.fast(t, budget, stop_depth) > 0 {
+                continue;
+            }
             *budget -= 1;
             match self.step(t) {
                 Ok(()) => {}
@@ -742,6 +748,422 @@ impl Vm {
     }
 
     // ---- the instruction loop ----
+
+    /// Run simple instructions, and plain calls and returns, until one needs the general path
+    /// (`step`) or the budget reaches a multiple of 1024 (where `execute` does its periodic
+    /// checks). Returns how many instructions ran. Never raises an exception: whenever an
+    /// instruction could, it stops before touching any state and leaves it to `step`.
+    fn fast(&mut self, t: &mut Thread, budget: &mut u64, stop_depth: usize) -> u64 {
+        // Calls and returns go through the general path while debugging tools watch them.
+        let plain_calls = self.config.log_calls.is_empty() && self.prof.is_none();
+        let mut n = 0u64;
+        'frame: loop {
+        let fi = t.frames.len() - 1;
+        let (code, base, sp_base, ctx, start_pc) = {
+            let f = &t.frames[fi];
+            (f.code.clone(), f.base as usize, f.sp_base as usize, f.method.class, f.pc as usize)
+        };
+        let insns: &[Insn] = &code.insns;
+        let mut pc = start_pc;
+        let v = &mut t.values;
+        loop {
+            if *budget & 0x3FF == 0 {
+                break;
+            }
+            let Some(&insn) = insns.get(pc) else { break };
+            let len = v.len();
+            match insn {
+                Insn::Load(i) => {
+                    let idx = base + i as usize;
+                    if idx >= sp_base {
+                        break;
+                    }
+                    let x = v[idx];
+                    v.push(x);
+                    pc += 1;
+                }
+                Insn::Load2(a, b) => {
+                    let (ia, ib) = (base + a as usize, base + b as usize);
+                    if ia >= sp_base || ib >= sp_base {
+                        break;
+                    }
+                    let (xa, xb) = (v[ia], v[ib]);
+                    v.push(xa);
+                    v.push(xb);
+                    pc += 2;
+                }
+                Insn::Iconst(c) => {
+                    v.push(Value::Int(c));
+                    pc += 1;
+                }
+                Insn::Store(i) => {
+                    let idx = base + i as usize;
+                    // Wide values also clear the next slot: general path.
+                    if idx >= sp_base || len <= sp_base || v[len - 1].is_wide() {
+                        break;
+                    }
+                    let x = v.pop().expect("checked");
+                    v[idx] = x;
+                    pc += 1;
+                }
+                Insn::Iinc(i, d) => {
+                    let idx = base + i as usize;
+                    if idx >= sp_base {
+                        break;
+                    }
+                    let Value::Int(x) = v[idx] else { break };
+                    v[idx] = Value::Int(x.wrapping_add(d as i32));
+                    pc += 1;
+                }
+                Insn::IBin(op) => {
+                    if len < sp_base + 2 {
+                        break;
+                    }
+                    let (Value::Int(a), Value::Int(b)) = (v[len - 2], v[len - 1]) else { break };
+                    let r = match op {
+                        IOp::Add => a.wrapping_add(b),
+                        IOp::Sub => a.wrapping_sub(b),
+                        IOp::Mul => a.wrapping_mul(b),
+                        IOp::Div | IOp::Rem if b == 0 => break,
+                        IOp::Div => a.wrapping_div(b),
+                        IOp::Rem => a.wrapping_rem(b),
+                        IOp::Shl => a.wrapping_shl(b as u32),
+                        IOp::Shr => a.wrapping_shr(b as u32),
+                        IOp::Ushr => ((a as u32).wrapping_shr(b as u32)) as i32,
+                        IOp::And => a & b,
+                        IOp::Or => a | b,
+                        IOp::Xor => a ^ b,
+                    };
+                    v.truncate(len - 2);
+                    v.push(Value::Int(r));
+                    pc += 1;
+                }
+                Insn::If(c, target) => {
+                    if len <= sp_base {
+                        break;
+                    }
+                    let Value::Int(x) = v[len - 1] else { break };
+                    v.truncate(len - 1);
+                    pc = if cond(c, x) { target as usize } else { pc + 1 };
+                }
+                Insn::IfICmp(c, target) => {
+                    if len < sp_base + 2 {
+                        break;
+                    }
+                    let (Value::Int(a), Value::Int(b)) = (v[len - 2], v[len - 1]) else { break };
+                    v.truncate(len - 2);
+                    pc = if cond(c, (a > b) as i32 - (a < b) as i32) { target as usize } else { pc + 1 };
+                }
+                Insn::IfNull(is_null, target) => {
+                    if len <= sp_base {
+                        break;
+                    }
+                    let Value::Ref(r) = v[len - 1] else { break };
+                    v.truncate(len - 1);
+                    pc = if r.is_none() == is_null { target as usize } else { pc + 1 };
+                }
+                Insn::Goto(target) => pc = target as usize,
+                Insn::Dup => {
+                    if len <= sp_base || v[len - 1].is_wide() {
+                        break;
+                    }
+                    let x = v[len - 1];
+                    v.push(x);
+                    pc += 1;
+                }
+                Insn::Pop => {
+                    if len <= sp_base || v[len - 1].is_wide() {
+                        break;
+                    }
+                    v.truncate(len - 1);
+                    pc += 1;
+                }
+                Insn::ArrayLength => {
+                    if len <= sp_base {
+                        break;
+                    }
+                    let Value::Ref(Some(o)) = v[len - 1] else { break };
+                    let n = match &self.heap.get(o).kind {
+                        ObjKind::ArrI(a) => a.len(),
+                        ObjKind::ArrB(a) => a.len(),
+                        ObjKind::ArrC(a) => a.len(),
+                        ObjKind::ArrS(a) => a.len(),
+                        ObjKind::ArrRef(a) => a.len(),
+                        ObjKind::ArrJ(a) => a.len(),
+                        ObjKind::ArrF(a) => a.len(),
+                        ObjKind::ArrD(a) => a.len(),
+                        _ => break,
+                    };
+                    v[len - 1] = Value::Int(n as i32);
+                    pc += 1;
+                }
+                Insn::ArrLoad(ty) => {
+                    if len < sp_base + 2 {
+                        break;
+                    }
+                    let (Value::Ref(Some(o)), Value::Int(i)) = (v[len - 2], v[len - 1]) else { break };
+                    if i < 0 {
+                        break;
+                    }
+                    let i = i as usize;
+                    let x = match (&self.heap.get(o).kind, ty) {
+                        (ObjKind::ArrI(a), ArrTy::Int) => a.get(i).map(|&x| Value::Int(x)),
+                        (ObjKind::ArrB(a), ArrTy::Byte | ArrTy::Bool) => a.get(i).map(|&x| Value::Int(x as i32)),
+                        (ObjKind::ArrC(a), ArrTy::Char) => a.get(i).map(|&x| Value::Int(x as i32)),
+                        (ObjKind::ArrS(a), ArrTy::Short) => a.get(i).map(|&x| Value::Int(x as i32)),
+                        (ObjKind::ArrRef(a), ArrTy::Ref) => a.get(i).map(|&x| Value::Ref(x)),
+                        _ => None,
+                    };
+                    let Some(x) = x else { break };
+                    v.truncate(len - 2);
+                    v.push(x);
+                    pc += 1;
+                }
+                Insn::GetField(idx) | Insn::LoadField(_, idx) => {
+                    let Some(&crate::class::Resolved::InstanceField { slot, kind }) = self.class(ctx).resolved_at(idx) else { break };
+                    let (obj, next) = match insn {
+                        Insn::LoadField(a, _) => {
+                            let ia = base + a as usize;
+                            if ia >= sp_base {
+                                break;
+                            }
+                            (v[ia], pc + 2)
+                        }
+                        _ => {
+                            if len <= sp_base {
+                                break;
+                            }
+                            (v[len - 1], pc + 1)
+                        }
+                    };
+                    let Value::Ref(Some(o)) = obj else { break };
+                    let x = match &self.heap.get(o).kind {
+                        ObjKind::Fields(f) => crate::heap::read_field(f, slot as usize, kind),
+                        _ => None,
+                    };
+                    let Some(x) = x else { break };
+                    if matches!(insn, Insn::GetField(_)) {
+                        v.truncate(len - 1);
+                    }
+                    v.push(x);
+                    pc = next;
+                }
+                Insn::ArrStore(ty) => {
+                    if len < sp_base + 3 {
+                        break;
+                    }
+                    let (Value::Ref(Some(o)), Value::Int(i), x) = (v[len - 3], v[len - 2], v[len - 1]) else { break };
+                    if i < 0 {
+                        break;
+                    }
+                    let i = i as usize;
+                    // Reference stores need a type check: only null and same-class stores here.
+                    if let (ArrTy::Ref, Value::Ref(Some(e))) = (ty, x) {
+                        let ac = self.heap.get(o).class;
+                        let Some(crate::class::ArrayElem::Ref(ec)) = self.class(ac).array_elem else { break };
+                        if self.heap.get(e).class != ec {
+                            break;
+                        }
+                    }
+                    let ok = match (&mut self.heap.get_mut(o).kind, ty, x) {
+                        (ObjKind::ArrI(a), ArrTy::Int, Value::Int(x)) => a.get_mut(i).map(|d| *d = x).is_some(),
+                        (ObjKind::ArrB(a), ArrTy::Byte | ArrTy::Bool, Value::Int(x)) => a.get_mut(i).map(|d| *d = x as i8).is_some(),
+                        (ObjKind::ArrC(a), ArrTy::Char, Value::Int(x)) => a.get_mut(i).map(|d| *d = x as u16).is_some(),
+                        (ObjKind::ArrS(a), ArrTy::Short, Value::Int(x)) => a.get_mut(i).map(|d| *d = x as i16).is_some(),
+                        (ObjKind::ArrRef(a), ArrTy::Ref, Value::Ref(x)) => a.get_mut(i).map(|d| *d = x).is_some(),
+                        _ => false,
+                    };
+                    if !ok {
+                        break;
+                    }
+                    v.truncate(len - 3);
+                    pc += 1;
+                }
+                Insn::Conv(c) => {
+                    if len <= sp_base {
+                        break;
+                    }
+                    let x = match (c, v[len - 1]) {
+                        (Conv::I2B, Value::Int(x)) => Value::Int(x as i8 as i32),
+                        (Conv::I2C, Value::Int(x)) => Value::Int(x as u16 as i32),
+                        (Conv::I2S, Value::Int(x)) => Value::Int(x as i16 as i32),
+                        (Conv::I2L, Value::Int(x)) => Value::Long(x as i64),
+                        (Conv::L2I, Value::Long(x)) => Value::Int(x as i32),
+                        _ => break,
+                    };
+                    v[len - 1] = x;
+                    pc += 1;
+                }
+                Insn::GetStatic(idx) | Insn::PutStatic(idx) => {
+                    let Some(&crate::class::Resolved::StaticField { class, slot }) = self.class(ctx).resolved_at(idx) else { break };
+                    if self.class(class).init != InitState::Done {
+                        break;
+                    }
+                    if matches!(insn, Insn::GetStatic(_)) {
+                        let Some(&x) = self.class(class).statics.get(slot as usize) else { break };
+                        v.push(x);
+                    } else {
+                        if len <= sp_base {
+                            break;
+                        }
+                        let x = v[len - 1];
+                        let Some(d) = self.class_mut(class).statics.get_mut(slot as usize) else { break };
+                        *d = x;
+                        v.truncate(len - 1);
+                    }
+                    pc += 1;
+                }
+                Insn::PutField(idx) if self.config.watch_fields.is_empty() => {
+                    let Some(&crate::class::Resolved::InstanceField { slot, .. }) = self.class(ctx).resolved_at(idx) else { break };
+                    if len < sp_base + 2 {
+                        break;
+                    }
+                    let (Value::Ref(Some(o)), x) = (v[len - 2], v[len - 1]) else { break };
+                    let ok = match &mut self.heap.get_mut(o).kind {
+                        ObjKind::Fields(f) => crate::heap::write_field(f, slot as usize, x),
+                        _ => false,
+                    };
+                    if !ok {
+                        break;
+                    }
+                    v.truncate(len - 2);
+                    pc += 1;
+                }
+                Insn::TableSwitch(sw) | Insn::LookupSwitch(sw) => {
+                    if len <= sp_base {
+                        break;
+                    }
+                    let Value::Int(key) = v[len - 1] else { break };
+                    let target = match code.switches.get(sw as usize) {
+                        Some(Switch::Table { low, default, targets }) => {
+                            let off = key as i64 - *low as i64;
+                            if off >= 0 && (off as usize) < targets.len() {
+                                targets[off as usize]
+                            } else {
+                                *default
+                            }
+                        }
+                        Some(Switch::Lookup { default, pairs }) => match pairs.binary_search_by_key(&key, |p| p.0) {
+                            Ok(i) => pairs[i].1,
+                            Err(_) => pairs.iter().find(|p| p.0 == key).map(|p| p.1).unwrap_or(*default),
+                        },
+                        None => break,
+                    };
+                    v.truncate(len - 1);
+                    pc = target as usize;
+                }
+                Insn::DupX1 => {
+                    if len < sp_base + 2 {
+                        break;
+                    }
+                    let (a, b) = (v[len - 2], v[len - 1]);
+                    v[len - 2] = b;
+                    v[len - 1] = a;
+                    v.push(b);
+                    pc += 1;
+                }
+                Insn::AconstNull => {
+                    v.push(Value::NULL);
+                    pc += 1;
+                }
+                Insn::IfACmp(eq, target) => {
+                    if len < sp_base + 2 {
+                        break;
+                    }
+                    let (Value::Ref(a), Value::Ref(b)) = (v[len - 2], v[len - 1]) else { break };
+                    v.truncate(len - 2);
+                    pc = if (a == b) == eq { target as usize } else { pc + 1 };
+                }
+                Insn::InvokeVirtual(idx) | Insn::InvokeInterface(idx) | Insn::InvokeSpecial(idx) | Insn::InvokeStatic(idx)
+                    if plain_calls =>
+                {
+                    use crate::class::Resolved;
+                    let target = match (insn, self.class(ctx).resolved_at(idx)) {
+                        (Insn::InvokeVirtual(_) | Insn::InvokeInterface(_), Some(&Resolved::Virtual(slot, nargs))) => {
+                            let Some(&Value::Ref(Some(recv))) = len.checked_sub(nargs as usize).and_then(|i| v.get(i)) else { break };
+                            let rc = self.heap.get(recv).class;
+                            match self.class(rc).vtable.get(slot as usize) {
+                                Some(&m) => m,
+                                None => break,
+                            }
+                        }
+                        (Insn::InvokeVirtual(_) | Insn::InvokeInterface(_), Some(&Resolved::Direct(m)))
+                        | (Insn::InvokeSpecial(_), Some(&Resolved::Method(m))) => {
+                            let nargs = self.method(m).n_args as usize;
+                            let Some(&Value::Ref(Some(_))) = len.checked_sub(nargs).and_then(|i| v.get(i)) else { break };
+                            m
+                        }
+                        (Insn::InvokeStatic(_), Some(&Resolved::Method(m))) => {
+                            if self.class(m.class).init != InitState::Done {
+                                break;
+                            }
+                            m
+                        }
+                        _ => break,
+                    };
+                    let meth = self.method(target);
+                    let MethodBody::Bytecode(callee) = &meth.body else { break };
+                    let nargs = meth.n_args as usize;
+                    if meth.flags & ACC_SYNCHRONIZED != 0
+                        || len < sp_base + nargs
+                        || t.frames.len() >= self.config.max_frames
+                        || v[len - nargs..].iter().any(|x| x.is_wide())
+                    {
+                        break;
+                    }
+                    let callee = callee.clone();
+                    callee.last_used.set(self.code_clock);
+                    let new_base = len - nargs;
+                    let locals_end = (new_base + callee.max_locals as usize).max(len);
+                    v.resize(locals_end, Value::Top);
+                    t.frames[fi].pc = (pc + 1) as u32;
+                    t.frames.push(Frame {
+                        method: target,
+                        code: callee,
+                        pc: 0,
+                        base: new_base as u32,
+                        sp_base: locals_end as u32,
+                        is_clinit: false,
+                        sync: None,
+                    });
+                    *budget -= 1;
+                    n += 1;
+                    continue 'frame;
+                }
+                Insn::Return | Insn::ReturnValue => {
+                    let f = &t.frames[fi];
+                    if f.sync.is_some() || f.is_clinit || fi <= stop_depth || !plain_calls {
+                        break;
+                    }
+                    let rv = if matches!(insn, Insn::ReturnValue) {
+                        if len <= sp_base {
+                            break;
+                        }
+                        Some(v[len - 1])
+                    } else {
+                        None
+                    };
+                    v.truncate(base);
+                    if let Some(x) = rv {
+                        v.push(x);
+                    }
+                    t.frames.pop();
+                    *budget -= 1;
+                    n += 1;
+                    continue 'frame;
+                }
+                _ => break,
+            }
+            *budget -= 1;
+            n += 1;
+        }
+        // Stopped inside this frame: save where.
+        if pc != start_pc {
+            t.frames[fi].pc = pc as u32;
+        }
+        return n;
+        }
+    }
 
     #[inline(always)]
     fn step(&mut self, t: &mut Thread) -> JResult<()> {
