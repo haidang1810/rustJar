@@ -40,6 +40,10 @@ pub enum Cmd {
     LongPress(i32, u64),
     Type(String),
     Screencap,
+    /// The screen as PNG if it changed since frame number SEQ (for streaming).
+    Frame(u64),
+    /// Paint at most N times per second (0: always).
+    Render(u64),
     Pixel(i32, i32),
     SaveState(Option<String>),
     LoadState(Option<String>),
@@ -65,6 +69,10 @@ pub const HELP: &str = "commands:
   longpress KEY MS              hold a key for MS milliseconds
   type TEXT                     type characters into a text box
   screencap                     the screen as PNG
+  frame SEQ                     for streaming: 8-byte little-endian frame number + PNG, or
+                                nothing when the screen has not changed since frame SEQ
+  render FPS                    paint at most FPS times per second (0: every frame); less
+                                CPU while nobody watches
   pixel X Y                     color of a pixel as RRGGBB
   savestate [FILE]              save the whole game state (default: the game's state folder)
   loadstate [FILE|latest]       load a state (default: the newest one)
@@ -127,6 +135,8 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
         }
         "type" | "text" => Cmd::Type(rest.to_string()),
         "screencap" | "screenshot" => Cmd::Screencap,
+        "frame" => Cmd::Frame(rest.parse().map_err(|_| "frame SEQ (0 for the first)")?),
+        "render" => Cmd::Render(rest.trim_end_matches("fps").trim().parse().map_err(|_| "render FPS (0: every frame)")?),
         "pixel" => xy().map(|(x, y)| Cmd::Pixel(x, y))?,
         "savestate" | "save" => Cmd::SaveState(opt(rest)),
         "loadstate" | "load" => Cmd::LoadState(opt(rest).filter(|r| r != "latest")),
@@ -224,6 +234,8 @@ pub struct Frame<'a> {
     pub argb: &'a [u32],
     pub width: u32,
     pub height: u32,
+    /// Number of frames shown so far (changes with every new frame).
+    pub seq: u64,
 }
 
 /// Handle the commands that only need the VM and the last frame; None for the others (the
@@ -234,6 +246,18 @@ pub fn execute_common(vm: &mut Vm, frame: Option<Frame>, cmd: &Cmd, data: &[u8])
             Some(f) if !f.argb.is_empty() => Reply::data(crate::png::encode(f.argb, f.width, f.height)),
             _ => Reply::err("nothing on the screen yet"),
         },
+        Cmd::Frame(since) => match frame {
+            Some(f) if !f.argb.is_empty() && f.seq != *since => {
+                let mut out = f.seq.to_le_bytes().to_vec();
+                out.extend(crate::png::encode(f.argb, f.width, f.height));
+                Reply::data(out)
+            }
+            _ => Reply::data(Vec::new()),
+        },
+        Cmd::Render(fps) => {
+            vm.set_render(1000u64.checked_div(*fps).unwrap_or(0), false);
+            Reply::ok(if *fps == 0 { "painting every frame".to_string() } else { format!("painting at most {fps} times per second") })
+        }
         Cmd::Pixel(x, y) => match frame {
             Some(f) if *x >= 0 && *y >= 0 && (*x as u32) < f.width && (*y as u32) < f.height => {
                 Reply::ok(format!("{:06X}", f.argb[*y as usize * f.width as usize + *x as usize] & 0xFF_FFFF))
@@ -666,6 +690,8 @@ mod tests {
         assert_eq!(parse("loadstate latest"), Ok(Cmd::LoadState(None)));
         assert_eq!(parse("rms pull Hải tặc"), Ok(Cmd::RmsPull("Hải tặc".into())));
         assert_eq!(parse("speed 2x"), Ok(Cmd::Speed(2.0)));
+        assert_eq!(parse("frame 0"), Ok(Cmd::Frame(0)));
+        assert_eq!(parse("render 5"), Ok(Cmd::Render(5)));
         assert!(parse("tap 10").is_err());
         assert!(parse("fly").is_err());
     }

@@ -36,6 +36,8 @@ Tọa độ là **pixel của màn hình game** (240x320 mặc định), không 
 | `longpress PHÍM MS` | Giữ phím MS mili giây (có lặp phím như điện thoại: sau 500 ms, mỗi 100 ms) |
 | `type CHỮ` | Gõ chữ vào ô nhập đang mở (phần còn lại của dòng, có thể có dấu cách) |
 | `screencap FILE.png` | Chụp màn hình game ra PNG (`-` để ghi ra stdout) |
+| `frame SEQ` | Cho việc truyền hình: nếu màn hình đã đổi kể từ khung số SEQ thì trả 8 byte số thứ tự khung mới (little-endian) + PNG; chưa đổi thì trả rỗng. Bắt đầu với `frame 0` |
+| `render FPS` | Vẽ tối đa FPS lần / giây (0: mọi khung). Không ai xem thì để thấp (ví dụ 5) cho đỡ CPU, có người xem thì `render 0` |
 | `pixel X Y` | Màu điểm ảnh dạng `RRGGBB` (ví dụ `FF0000` là đỏ): bot dùng để "nhìn" màn hình |
 | `savestate [FILE]` | Lưu toàn bộ trạng thái (mặc định vào thư mục save state của game) |
 | `loadstate [FILE \| latest]` | Tải trạng thái (mặc định bản mới nhất) |

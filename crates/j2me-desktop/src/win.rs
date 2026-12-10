@@ -1321,7 +1321,7 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                         continue;
                     }
                     let common = with_state(|s| {
-                        let frame = control::Frame { argb: &s.pixels, width: s.sw as u32, height: s.sh as u32 };
+                        let frame = control::Frame { argb: &s.pixels, width: s.sw as u32, height: s.sh as u32, seq: host.frames };
                         control::execute_common(&mut sess.vm, Some(frame), &cmd, &req.data)
                     })
                     .flatten();

@@ -142,7 +142,7 @@ pub fn run(
                     req.answer(Reply::ok(""));
                     continue;
                 }
-                let frame = control::Frame { argb: &host.frame, width: host.width, height: host.height };
+                let frame = control::Frame { argb: &host.frame, width: host.width, height: host.height, seq: host.frames };
                 if let Some(r) = control::execute_common(vm, Some(frame), &cmd, &req.data) {
                     req.answer(r);
                     continue;
