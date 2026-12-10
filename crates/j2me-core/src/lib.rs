@@ -6,6 +6,7 @@
 //! - No global mutable state: everything lives in [`Vm`].
 
 mod analyze;
+pub mod audio;
 mod class;
 mod classfile;
 mod decode;
@@ -222,6 +223,9 @@ pub struct Vm {
     pub(crate) frame_ready: bool,
     pub(crate) glyphs: FxMap<(i32, u16), Glyph>,
     pub(crate) font_cache: FxMap<i32, (i32, i32)>,
+    /// Duration of each loaded sound (MMAPI player handle -> microseconds).
+    pub(crate) sound_durations: FxMap<i32, u64>,
+    pub(crate) next_sound: i32,
     /// Main attributes of the jar manifest, read on first use.
     pub(crate) manifest: Option<Vec<(String, String)>>,
     pub(crate) prof: Option<Box<Profile>>,
@@ -282,6 +286,8 @@ impl Vm {
             frame_ready: false,
             glyphs: FxMap::default(),
             font_cache: FxMap::default(),
+            sound_durations: FxMap::default(),
+            next_sound: 1,
             manifest: None,
             prof: None,
             string_class_id: None,
@@ -341,6 +347,9 @@ impl Vm {
                 }
             }
             _ => {}
+        }
+        for h in self.platform.audio_finished() {
+            self.post_event([natives::media::EV_MEDIA, h, natives::media::END_OF_MEDIA]);
         }
         let result = self.run_slice();
         self.platform.net_flush();

@@ -104,6 +104,38 @@ pub trait Platform {
     fn net_flush(&mut self) {}
 
     fn net_close(&mut self, _h: i32) {}
+
+    // ---- Sound (MMAPI). `id` identifies a player's sound from `audio_load` to `audio_close`.
+    // All optional: a host without sound ignores them and players stay silent. ----
+
+    fn audio_load(&mut self, _id: i32, _sound: crate::audio::Sound) {}
+
+    /// Start (or resume) playing; `loops` is the total number of plays, -1 for forever. A sound
+    /// that had reached its end starts again from the beginning.
+    fn audio_play(&mut self, _id: i32, _loops: i32) {}
+
+    /// Pause, keeping the position.
+    fn audio_stop(&mut self, _id: i32) {}
+
+    fn audio_close(&mut self, _id: i32) {}
+
+    /// Volume 0..100.
+    fn audio_volume(&mut self, _id: i32, _level: i32) {}
+
+    fn audio_seek(&mut self, _id: i32, _us: u64) {}
+
+    /// Playback position in microseconds.
+    fn audio_position(&mut self, _id: i32) -> u64 {
+        0
+    }
+
+    /// `Manager.playTone`: one note (60 = middle C), fire and forget.
+    fn audio_tone(&mut self, _note: i32, _duration_ms: i32, _volume: i32) {}
+
+    /// Sounds that played to their end since the last call (each one at most once).
+    fn audio_finished(&mut self) -> Vec<i32> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

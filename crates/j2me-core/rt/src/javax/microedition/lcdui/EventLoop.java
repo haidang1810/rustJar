@@ -20,6 +20,7 @@ public final class EventLoop {
     static final int RESUME = 12;
     static final int DESTROY = 13;
     static final int TIMER = 14;
+    static final int MEDIA = 15;
 
     private EventLoop() {
     }
@@ -42,6 +43,15 @@ public final class EventLoop {
             }
             if (type == RESUME) {
                 javax.microedition.midlet.Launcher.resume();
+                continue;
+            }
+            if (type == MEDIA) {
+                // Player listeners run outside the display lock, like on a phone.
+                try {
+                    javax.microedition.media.PlayerImpl.event(ev[1], ev[2]);
+                } catch (Throwable e) {
+                    System.err.println("media event: " + e);
+                }
                 continue;
             }
             if (type == DESTROY) {

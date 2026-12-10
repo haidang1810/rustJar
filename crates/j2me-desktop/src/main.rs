@@ -5,6 +5,7 @@
 //! - `--main`: run a plain CLDC `main(String[])` class (tests, benchmarks).
 //! - `--analyze`: report the APIs a jar needs that the VM lacks.
 
+mod audio;
 mod net;
 mod platform;
 mod shot;
@@ -295,6 +296,9 @@ fn run_midlet(args: &[String]) {
     } else {
         platform::DesktopPlatform::new(&game)
     };
+    let mut plat = plat;
+    // Headless runs are silent unless asked (J2ME_SOUND=1).
+    plat.set_sound(shot.is_none() || std::env::var_os("J2ME_SOUND").is_some());
     let waker = plat.waker();
     vm.set_platform(Box::new(plat));
     if let Err(e) = vm.start_midlet(midlet.as_deref()) {

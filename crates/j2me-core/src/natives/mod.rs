@@ -1,6 +1,7 @@
 //! Built-in classes implemented in Rust (CLDC/MIDP library). Static tables only: no mutable globals.
 
 mod lang;
+pub(crate) mod media;
 mod midp;
 mod rt;
 mod string;
@@ -84,6 +85,7 @@ pub(crate) fn lookup_override(class: &str, name: &str, desc: &str) -> Option<Nat
     rt::NATIVES
         .iter()
         .chain(midp::NATIVES.iter())
+        .chain(media::NATIVES.iter())
         .find(|n| n.0 == class && n.1 == name && n.2 == desc)
         .map(|n| n.3)
 }
@@ -293,7 +295,7 @@ mod tests {
                 }
             }
         }
-        for n in super::rt::NATIVES.iter().chain(super::midp::NATIVES.iter()) {
+        for n in super::rt::NATIVES.iter().chain(super::midp::NATIVES.iter()).chain(super::media::NATIVES.iter()) {
             let key = format!("{}.{}{}", n.0, n.1, n.2);
             assert!(declared.contains(&key), "implementation without a native declaration: {key}");
         }

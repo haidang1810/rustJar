@@ -326,7 +326,7 @@ strip = true
 | 6 | Mạng: `SocketConnection`, `HttpConnection` qua trait `Network` của host, socket non-blocking, `Wake::OnIo` | Kết nối được server game online |
 | 7 | Nhập chữ: phím PC gửi mã ký tự (QWERTY), `TextBox`/`TextField`, dán chữ; font bitmap có tiếng Việt | Đăng nhập và đi lại được trong Ngọc Rồng Online / Hải Tặc Tí Hon online |
 | 8 | Bản X11 cho Ubuntu Desktop, âm thanh (MIDI, tone, WAV/AMR) | Game có tiếng, chạy trên Ubuntu |
-| 9 | Form UI còn lại (`List`, `Form`, `Alert`), Nokia UI API | Game có menu dạng form chạy đúng |
+| 9 | Form UI còn lại (`List`, `Form`, `Alert`). Không làm Nokia UI API (xem mục 13) | Game có menu dạng form chạy đúng |
 | 10 | `j2me-server` headless (xuất PNG, test tương thích hàng loạt) | Bảng tương thích |
 | 11 | Tối ưu: ảnh palette, heap nhỏ, đo lại; save state | Đạt mục tiêu tài nguyên (đo lại trên game online) |
 
@@ -371,6 +371,7 @@ Phần khó là **tương thích**, không phải tốc độ:
 - **Giao diện:** chỉ màn hình game + bàn phím ảo gọn bên cạnh, không vẽ skin nguyên chiếc điện thoại.
 - **Chuột là cách điều khiển chính:** click thẳng vào màn hình game (pointer events như MicroEmulator), `hasPointerEvents()` trả `true`. Bàn phím PC vẫn dùng được, gửi cả mã ký tự để gõ chữ.
 - **Game mục tiêu:** game online Việt kiểu Ngọc Rồng Online, Hải Tặc Tí Hon. Đang có sẵn Hải Tặc Tí Hon bản offline để test sớm; bản online sẽ kiếm sau.
+- **Không làm Nokia UI API** (`com.nokia.mid.ui`: FullCanvas, DirectGraphics…): bàn phím ảo và các nút như hiện tại là đủ.
 - **Mỗi tiến trình giả lập chỉ chạy 1 game / 1 tài khoản.** Không cần nhiều VM trong một tiến trình trên desktop (vẫn giữ nguyên tắc không `static` trong lõi).
 - **Hệ quả cần lưu ý:**
   - Lõi cần trait `Network` do host cấp; socket non-blocking để green thread chờ mạng không chặn cả game.

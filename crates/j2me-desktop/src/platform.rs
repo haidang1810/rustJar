@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use j2me_core::{Glyph, NetStatus, Platform};
 
+use crate::audio::Audio;
 use crate::net::{Net, Waker};
 
 pub struct DesktopPlatform {
@@ -12,6 +13,7 @@ pub struct DesktopPlatform {
     rms_dir: Option<PathBuf>,
     mem: j2me_core::MemPlatform,
     net: Net,
+    audio: Audio,
     waker: Waker,
     #[cfg(windows)]
     gdi: gdi::Fonts,
@@ -51,10 +53,16 @@ impl DesktopPlatform {
             rms_dir,
             mem: j2me_core::MemPlatform::default(),
             net: Net::new(waker),
+            audio: Audio::new(waker),
             waker,
             #[cfg(windows)]
             gdi: gdi::Fonts::new(),
         }
+    }
+
+    /// Turn sound output on or off (off for headless runs).
+    pub fn set_sound(&mut self, on: bool) {
+        self.audio.enabled = on;
     }
 
     /// Signalled when a socket has news for the VM.
@@ -161,6 +169,33 @@ impl Platform for DesktopPlatform {
     }
     fn net_flush(&mut self) {
         self.net.flush()
+    }
+    fn audio_load(&mut self, id: i32, sound: j2me_core::audio::Sound) {
+        self.audio.load(id, sound);
+    }
+    fn audio_play(&mut self, id: i32, loops: i32) {
+        self.audio.play(id, loops);
+    }
+    fn audio_stop(&mut self, id: i32) {
+        self.audio.stop(id);
+    }
+    fn audio_close(&mut self, id: i32) {
+        self.audio.close(id);
+    }
+    fn audio_volume(&mut self, id: i32, level: i32) {
+        self.audio.volume(id, level);
+    }
+    fn audio_seek(&mut self, id: i32, us: u64) {
+        self.audio.seek(id, us);
+    }
+    fn audio_position(&mut self, id: i32) -> u64 {
+        self.audio.position(id)
+    }
+    fn audio_tone(&mut self, note: i32, duration_ms: i32, volume: i32) {
+        self.audio.tone(note, duration_ms, volume);
+    }
+    fn audio_finished(&mut self) -> Vec<i32> {
+        self.audio.finished()
     }
     fn net_close(&mut self, h: i32) {
         self.net.close(h)
