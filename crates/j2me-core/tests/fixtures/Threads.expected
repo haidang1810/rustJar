@@ -1,0 +1,12 @@
+main=main
+counter=2000
+alive=false
+shared=900
+sum=5050
+order=fast slow
+sleeper interrupted
+waited>=200: true
+IMSE
+ticks>=3
+still running
+done

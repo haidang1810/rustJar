@@ -1,0 +1,4 @@
+/target
+*.jar
+!crates/j2me-core/tests/fixtures/*.jar
+!crates/j2me-core/rt/rt.jar

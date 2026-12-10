@@ -1,0 +1,14 @@
+[package]
+name = "j2me-desktop"
+description = "Desktop shell for the J2ME emulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "j2me-emu"
+path = "src/main.rs"
+
+[dependencies]
+j2me-core = { path = "../j2me-core" }
+miniz_oxide = "0.8"

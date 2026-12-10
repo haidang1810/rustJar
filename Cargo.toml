@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/j2me-core", "crates/j2me-desktop"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The interpreter is the hot path: optimize it for speed, the rest for size.
+[profile.release.package.j2me-core]
+opt-level = 3

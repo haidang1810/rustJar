@@ -1,0 +1,9 @@
+[package]
+name = "j2me-core"
+description = "J2ME (CLDC/MIDP) virtual machine core: no OS access, host-driven"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+miniz_oxide = "0.8"

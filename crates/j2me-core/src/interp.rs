@@ -1,0 +1,1398 @@
+//! The interpreter: frames on a shared per-thread value stack, executing pre-decoded instructions.
+
+use std::rc::Rc;
+
+use crate::class::{ArrayElem, ClassId, InitState, MethodBody, MethodId, Resolved};
+use crate::classfile::{Constant, ACC_ABSTRACT, ACC_INTERFACE, ACC_STATIC, ACC_SYNCHRONIZED};
+use crate::decode::{ArrTy, Code, Cond, Conv, FOp, IOp, Insn, Switch};
+use crate::heap::{JStr, ObjKind};
+use crate::sched::TState;
+use crate::value::{bad, Flow, JResult, ObjId, Ref, Value, VmError};
+use crate::Vm;
+
+pub(crate) struct Frame {
+    pub method: MethodId,
+    pub code: Rc<Code>,
+    pub pc: u32,
+    /// Start of local variables in `Thread::values`.
+    pub base: u32,
+    /// Start of the operand stack (= base + max_locals).
+    pub sp_base: u32,
+    pub is_clinit: bool,
+    /// Monitor held because the method is `synchronized`; released on return or unwind.
+    pub sync: Option<ObjId>,
+}
+
+pub(crate) struct Thread {
+    pub id: u32,
+    /// The java.lang.Thread object (created lazily for the main thread).
+    pub obj: Option<ObjId>,
+    pub state: TState,
+    pub interrupted: bool,
+    /// Exception to throw as soon as the thread runs again (InterruptedException from interrupt()).
+    pub pending: Option<ObjId>,
+    pub values: Vec<Value>,
+    pub frames: Vec<Frame>,
+    scratch: Vec<Value>,
+}
+
+pub(crate) enum Exec {
+    /// The frames above the stop depth have all returned.
+    Done,
+    /// The instruction budget ran out.
+    Yield,
+    /// An exception escaped past the stop depth.
+    Threw(ObjId),
+}
+
+impl Thread {
+    pub fn new(id: u32, obj: Option<ObjId>) -> Thread {
+        Thread {
+            id,
+            obj,
+            state: TState::Runnable,
+            interrupted: false,
+            pending: None,
+            values: Vec::with_capacity(64),
+            frames: Vec::with_capacity(16),
+            scratch: Vec::new(),
+        }
+    }
+    #[inline]
+    pub fn push(&mut self, v: Value) {
+        self.values.push(v);
+    }
+    #[inline]
+    pub fn pop(&mut self) -> JResult<Value> {
+        match self.values.pop() {
+            Some(v) => Ok(v),
+            None => bad("operand stack underflow"),
+        }
+    }
+    #[inline]
+    fn pop_i(&mut self) -> JResult<i32> {
+        self.pop()?.as_int()
+    }
+    #[inline]
+    fn pop_l(&mut self) -> JResult<i64> {
+        self.pop()?.as_long()
+    }
+    #[inline]
+    fn pop_f(&mut self) -> JResult<f32> {
+        self.pop()?.as_float()
+    }
+    #[inline]
+    fn pop_d(&mut self) -> JResult<f64> {
+        self.pop()?.as_double()
+    }
+    #[inline]
+    fn pop_r(&mut self) -> JResult<Ref> {
+        self.pop()?.as_ref()
+    }
+    fn peek(&self, depth_from_top: usize) -> JResult<Value> {
+        let n = self.values.len();
+        if depth_from_top >= n {
+            return bad("operand stack underflow");
+        }
+        Ok(self.values[n - 1 - depth_from_top])
+    }
+}
+
+fn cond(c: Cond, v: i32) -> bool {
+    match c {
+        Cond::Eq => v == 0,
+        Cond::Ne => v != 0,
+        Cond::Lt => v < 0,
+        Cond::Ge => v >= 0,
+        Cond::Gt => v > 0,
+        Cond::Le => v <= 0,
+    }
+}
+
+impl Vm {
+    // ---- exceptions created by the VM ----
+
+    /// Allocate an exception object of a built-in class and return it as a `Flow::Throw`.
+    pub(crate) fn throw(&mut self, class: &str, msg: Option<&str>) -> Flow {
+        match self.new_throwable(class, msg) {
+            Ok(o) => Flow::Throw(o),
+            Err(e) => Flow::Error(e),
+        }
+    }
+
+    pub(crate) fn new_throwable(&mut self, class: &str, msg: Option<&str>) -> Result<ObjId, VmError> {
+        let c = self.load_class(class)?;
+        let obj = self.alloc_instance(c);
+        if let Some(m) = msg {
+            let s = self.new_string(m);
+            if let ObjKind::Fields(f) = &mut self.heap.get_mut(obj).kind {
+                // Throwable.message is slot 0 (Object has no fields).
+                if let Some(slot) = f.get_mut(0) {
+                    *slot = Value::Ref(Some(s));
+                }
+            }
+        }
+        Ok(obj)
+    }
+
+    pub(crate) fn npe(&mut self) -> Flow {
+        self.throw("java/lang/NullPointerException", None)
+    }
+
+    pub(crate) fn alloc_instance(&mut self, c: ClassId) -> ObjId {
+        let cl = self.class(c);
+        let kind = match cl.alloc {
+            crate::class::AllocKind::Fields => ObjKind::Fields(cl.instance_template.to_vec().into_boxed_slice()),
+            crate::class::AllocKind::Str => ObjKind::Str(JStr::Latin1(Box::new([]))),
+            crate::class::AllocKind::StrBuf => ObjKind::StrBuf(Vec::new()),
+        };
+        self.heap.alloc(c, kind)
+    }
+
+    // ---- class initialization ----
+
+    /// Make sure `c` is initialized. Returns `false` if a `<clinit>` frame was pushed: the caller
+    /// must re-execute its instruction after that frame returns.
+    pub(crate) fn ensure_init(&mut self, t: &mut Thread, c: ClassId) -> JResult<bool> {
+        loop {
+            match self.class(c).init {
+                InitState::Done => return Ok(true),
+                InitState::InProgress(tid) if tid == t.id => return Ok(true),
+                InitState::InProgress(_) => {
+                    // Another thread is running <clinit>: retry this instruction until it is done.
+                    return Ok(false);
+                }
+                InitState::Failed => {
+                    let name = self.class(c).name.replace('/', ".");
+                    return Err(self.throw("java/lang/NoClassDefFoundError", Some(&name)));
+                }
+                InitState::NotInit => {}
+            }
+            if let Some(s) = self.class(c).super_class {
+                if self.class(s).init == InitState::NotInit {
+                    if !self.ensure_init(t, s)? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+            }
+            self.class_mut(c).init = InitState::InProgress(t.id);
+            self.apply_string_consts(c);
+            let sel = self.sel_clinit;
+            let Some(idx) = self.class(c).find_method(sel) else {
+                self.class_mut(c).init = InitState::Done;
+                return Ok(true);
+            };
+            let m = MethodId { class: c, index: idx };
+            match &self.method(m).body {
+                MethodBody::Native(f) => {
+                    let f = *f;
+                    if let Err(e) = f(self, t, &[]) {
+                        self.class_mut(c).init = InitState::Failed;
+                        return Err(e);
+                    }
+                    self.class_mut(c).init = InitState::Done;
+                    return Ok(true);
+                }
+                _ => {
+                    self.push_frame(t, m)?;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    fn apply_string_consts(&mut self, c: ClassId) {
+        let mut i = 0;
+        while i < self.pending_string_consts.len() {
+            let (pc, slot, cv) = self.pending_string_consts[i];
+            if pc != c {
+                i += 1;
+                continue;
+            }
+            self.pending_string_consts.swap_remove(i);
+            let s = match self.class(c).constants.get(cv as usize) {
+                Some(Constant::String(u)) => self.class(c).utf8(*u).ok().map(|s| s.to_owned()),
+                _ => None,
+            };
+            if let Some(s) = s {
+                let o = self.intern(JStr::from_str(&s));
+                self.class_mut(c).statics[slot as usize] = Value::Ref(Some(o));
+            }
+        }
+    }
+
+    // ---- calls ----
+
+    /// Push a frame for bytecode method `m`; its arguments are on top of the operand stack.
+    pub(crate) fn push_frame(&mut self, t: &mut Thread, m: MethodId) -> JResult<()> {
+        let code = self.method_code(m)?;
+        code.last_used.set(self.code_clock);
+        let method = self.method(m);
+        let n_args = method.n_args as usize;
+        let is_clinit = method.selector == self.sel_clinit;
+        if t.frames.len() >= self.config.max_frames {
+            return Err(self.throw("java/lang/StackOverflowError", None));
+        }
+        if t.values.len() < n_args {
+            return bad("not enough arguments on the stack");
+        }
+        let start = t.values.len() - n_args;
+        let base = start;
+        // Spread arguments into local slots: long/double take two.
+        if t.values[start..].iter().any(|v| v.is_wide()) {
+            let mut scratch = std::mem::take(&mut t.scratch);
+            scratch.clear();
+            scratch.extend(t.values.drain(start..));
+            for v in &scratch {
+                t.values.push(*v);
+                if v.is_wide() {
+                    t.values.push(Value::Top);
+                }
+            }
+            t.scratch = scratch;
+        }
+        let locals_end = (base + code.max_locals as usize).max(t.values.len());
+        t.values.resize(locals_end, Value::Top);
+        t.frames.push(Frame {
+            method: m,
+            code,
+            pc: 0,
+            base: base as u32,
+            sp_base: locals_end as u32,
+            is_clinit,
+            sync: None,
+        });
+        Ok(())
+    }
+
+    /// The decoded code of a bytecode method, decoding it on first use.
+    fn method_code(&mut self, m: MethodId) -> JResult<Rc<Code>> {
+        match &self.method(m).body {
+            MethodBody::Bytecode(c) => return Ok(c.clone()),
+            MethodBody::Lazy(_) => {}
+            MethodBody::Evicted => return self.reload_code(m),
+            _ => return bad("push_frame on non-bytecode method"),
+        }
+        let class_name = self.class(m.class).name.clone();
+        let method = &mut self.classes[m.class.0 as usize].methods[m.index as usize];
+        let MethodBody::Lazy(attr) = std::mem::replace(&mut method.body, MethodBody::Missing) else {
+            return bad("method body changed while decoding");
+        };
+        match crate::decode::decode(&attr) {
+            Ok(code) => {
+                let code = Rc::new(code);
+                method.body = MethodBody::Bytecode(code.clone());
+                Ok(code)
+            }
+            Err(e) => {
+                let msg = format!("{class_name}.{}{}: {e}", method.name, method.desc);
+                method.body = MethodBody::Lazy(attr);
+                Err(Flow::Error(VmError::BadCode(msg)))
+            }
+        }
+    }
+
+    /// Decode an evicted method again from its class file.
+    fn reload_code(&mut self, m: MethodId) -> JResult<Rc<Code>> {
+        let cname = self.class(m.class).name.to_string();
+        let (mname, mdesc) = {
+            let meth = self.method(m);
+            (meth.name.to_string(), meth.desc.to_string())
+        };
+        let err = |what: &str| Flow::Error(VmError::BadCode(format!("{cname}.{mname}{mdesc}: {what}")));
+        // Methods of one class are usually first called together: keep the last parsed class's
+        // code until a method of another class is needed.
+        let take = |cache: &mut Option<crate::CodeCache>| {
+            cache
+                .as_mut()
+                .filter(|(c, _)| *c == m.class)
+                .and_then(|(_, codes)| codes.iter_mut().find(|x| *x.0 == *mname && *x.1 == *mdesc))
+                .and_then(|x| x.2.take())
+        };
+        let attr = match take(&mut self.code_cache) {
+            Some(a) => a,
+            None => {
+                let bytes = self.class_bytes(&cname).ok_or_else(|| err("class file vanished"))?;
+                let cf = crate::classfile::ClassFile::parse(&bytes).map_err(Flow::Error)?;
+                let codes = cf.methods.into_iter().map(|x| (x.name, x.desc, x.code)).collect();
+                self.code_cache = Some((m.class, codes));
+                take(&mut self.code_cache).ok_or_else(|| err("method missing from the class file"))?
+            }
+        };
+        let code = Rc::new(crate::decode::decode(&attr).map_err(|e| err(&e.to_string()))?);
+        self.classes[m.class.0 as usize].methods[m.index as usize].body = MethodBody::Bytecode(code.clone());
+        Ok(code)
+    }
+
+    /// Invoke `m` with its arguments on top of the operand stack.
+    pub(crate) fn invoke(&mut self, t: &mut Thread, m: MethodId) -> JResult<()> {
+        if !self.config.log_calls.is_empty() {
+            self.log_call(t, m);
+        }
+        let method = self.method(m);
+        match &method.body {
+            MethodBody::Bytecode(_) | MethodBody::Lazy(_) | MethodBody::Evicted => {
+                if method.flags & ACC_SYNCHRONIZED != 0 {
+                    let lock = if method.flags & ACC_STATIC != 0 {
+                        self.class_object(m.class)
+                    } else {
+                        let n = method.n_args as usize;
+                        match t.values.len().checked_sub(n).and_then(|i| t.values.get(i)) {
+                            Some(Value::Ref(Some(o))) => *o,
+                            _ => return bad("synchronized method without receiver"),
+                        }
+                    };
+                    self.push_frame(t, m)?;
+                    t.frames.last_mut().expect("frame").sync = Some(lock);
+                    self.monitor_enter(t, lock)
+                } else {
+                    self.push_frame(t, m)
+                }
+            }
+            MethodBody::Native(f) => {
+                let f = *f;
+                let n = method.n_args as usize;
+                if t.values.len() < n {
+                    return bad("not enough arguments on the stack");
+                }
+                let start = t.values.len() - n;
+                // Most natives take few arguments; drawing ones take up to 18. Keep them off the heap.
+                let mut small = [Value::Top; 4];
+                let mut big: [Value; 20];
+                let args: Vec<Value>;
+                let a: &[Value] = if n <= small.len() {
+                    small[..n].copy_from_slice(&t.values[start..]);
+                    t.values.truncate(start);
+                    &small[..n]
+                } else if n <= 20 {
+                    big = [Value::Top; 20];
+                    big[..n].copy_from_slice(&t.values[start..]);
+                    t.values.truncate(start);
+                    &big[..n]
+                } else {
+                    args = t.values.drain(start..).collect();
+                    &args
+                };
+                let r = if self.prof.is_some() {
+                    let t0 = std::time::Instant::now();
+                    let r = f(self, t, a);
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    if let Some(p) = self.prof.as_mut() {
+                        let e = p.natives.entry(m).or_default();
+                        e.0 += 1;
+                        e.1 += ns;
+                    }
+                    r?
+                } else {
+                    f(self, t, a)?
+                };
+                if let Some(v) = r {
+                    t.push(v);
+                }
+                Ok(())
+            }
+            MethodBody::Abstract => {
+                let msg = format!("{}.{}{}", self.class(m.class).name, method.name, method.desc);
+                Err(self.throw("java/lang/AbstractMethodError", Some(&msg)))
+            }
+            MethodBody::Missing => {
+                let msg = format!("{}.{}{}", self.class(m.class).name.replace('/', "."), method.name, method.desc);
+                Err(Flow::Error(VmError::Unsupported(format!("native method {msg}"))))
+            }
+        }
+    }
+
+    /// Call a Java method from native code and wait for its result.
+    pub(crate) fn invoke_nested(&mut self, t: &mut Thread, m: MethodId, args: &[Value]) -> JResult<Option<Value>> {
+        self.nest += 1;
+        let r = self.invoke_nested_inner(t, m, args);
+        self.nest -= 1;
+        r
+    }
+
+    fn invoke_nested_inner(&mut self, t: &mut Thread, m: MethodId, args: &[Value]) -> JResult<Option<Value>> {
+        let depth = t.frames.len();
+        let before = t.values.len();
+        for a in args {
+            t.push(*a);
+        }
+        self.invoke(t, m)?;
+        if t.frames.len() > depth {
+            let mut budget = u64::MAX;
+            match self.execute(t, depth, &mut budget)? {
+                Exec::Done => {}
+                Exec::Threw(ex) => return Err(Flow::Throw(ex)),
+                Exec::Yield => return bad("nested call yielded"),
+            }
+        }
+        if self.method(m).returns_value && t.values.len() > before {
+            Ok(Some(t.pop()?))
+        } else {
+            t.values.truncate(before);
+            Ok(None)
+        }
+    }
+
+    /// Run until the frame count drops to `stop_depth`, the budget runs out, or an exception escapes.
+    pub(crate) fn execute(&mut self, t: &mut Thread, stop_depth: usize, budget: &mut u64) -> Result<Exec, VmError> {
+        if let Some(ex) = t.pending.take() {
+            if let Some(ex) = self.unwind(t, ex, stop_depth)? {
+                return Ok(Exec::Threw(ex));
+            }
+        }
+        loop {
+            if t.frames.len() <= stop_depth {
+                return Ok(Exec::Done);
+            }
+            if *budget & 0x3FF == 0 {
+                if *budget == 0 {
+                    return Ok(Exec::Yield);
+                }
+                if self.prof.is_some() {
+                    self.sample(t);
+                }
+                // Let the scheduler collect garbage when the heap has grown enough.
+                if self.nest == 0 && self.heap.bytes > self.gc_next {
+                    return Ok(Exec::Yield);
+                }
+            }
+            *budget -= 1;
+            match self.step(t) {
+                Ok(()) => {}
+                Err(Flow::Throw(ex)) => {
+                    if let Some(ex) = self.unwind(t, ex, stop_depth)? {
+                        return Ok(Exec::Threw(ex));
+                    }
+                }
+                Err(Flow::Yield) => return Ok(Exec::Yield),
+                Err(Flow::Error(e)) => {
+                    // A missing class, method or field is a Java error the game may catch (real
+                    // phones throw NoClassDefFoundError etc.), not a reason to stop the VM.
+                    let class = match &e {
+                        VmError::ClassNotFound(_) | VmError::ClassFormat(_) => "java/lang/NoClassDefFoundError",
+                        VmError::Link(m) if m.starts_with("no method") => "java/lang/NoSuchMethodError",
+                        VmError::Link(m) if m.starts_with("no field") || m.starts_with("no static field") => {
+                            "java/lang/NoSuchFieldError"
+                        }
+                        VmError::Link(_) => "java/lang/NoClassDefFoundError",
+                        _ => return Err(e),
+                    };
+                    let msg = e.to_string();
+                    let Ok(ex) = self.new_throwable(class, Some(&msg)) else { return Err(e) };
+                    self.err_buf.push_str(&format!("[vm] {msg}
+"));
+                    if let Some(ex) = self.unwind(t, ex, stop_depth)? {
+                        return Ok(Exec::Threw(ex));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Find a handler for `ex`. Returns `Some(ex)` if it escapes past `stop_depth`.
+    fn unwind(&mut self, t: &mut Thread, ex: ObjId, stop_depth: usize) -> Result<Option<ObjId>, VmError> {
+        let ex_class = self.heap.get(ex).class;
+        if self.config.trace_exceptions {
+            self.trace_throw(t, ex);
+        }
+        loop {
+            if t.frames.len() <= stop_depth {
+                return Ok(Some(ex));
+            }
+            let f = t.frames.last().expect("frame");
+            let pc = f.pc.saturating_sub(1);
+            let ctx = f.method.class;
+            let code = f.code.clone();
+            for h in code.handlers.iter() {
+                if h.start <= pc && pc < h.end {
+                    // A catch type that cannot be loaded cannot match any thrown object.
+                    let matches = h.catch_type == 0
+                        || match self.resolve_class(ctx, h.catch_type) {
+                            Ok(c) => self.is_assignable(ex_class, c),
+                            Err(_) => false,
+                        };
+                    if matches {
+                        let f = t.frames.last_mut().expect("frame");
+                        t.values.truncate(f.sp_base as usize);
+                        t.values.push(Value::Ref(Some(ex)));
+                        f.pc = h.handler;
+                        return Ok(None);
+                    }
+                }
+            }
+            let f = t.frames.pop().expect("frame");
+            t.values.truncate(f.base as usize);
+            if let Some(o) = f.sync {
+                let _ = self.monitor_exit(t, o);
+            }
+            if f.is_clinit {
+                self.class_mut(f.method.class).init = InitState::Failed;
+                // The caller was rewound to re-run its instruction; point it back at it.
+                if let Some(caller) = t.frames.last_mut() {
+                    caller.pc += 1;
+                }
+            }
+        }
+    }
+
+    /// Debugging: print calls to the methods listed in `VmConfig::log_calls`, with their arguments.
+    #[cold]
+    fn log_call(&mut self, t: &Thread, m: MethodId) {
+        let meth = self.method(m);
+        let short = format!("{}.{}", self.class(m.class).name.replace('/', "."), meth.name);
+        if !self.config.log_calls.contains(&short) {
+            return;
+        }
+        let n = meth.n_args as usize;
+        let args = &t.values[t.values.len().saturating_sub(n)..];
+        let mut s = format!("[call] {short}{}(", meth.desc);
+        for (i, v) in args.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            match v {
+                Value::Ref(Some(o)) => match &self.heap.get(*o).kind {
+                    ObjKind::Str(js) => s.push_str(&format!("{:?}", js.to_string_lossy())),
+                    ObjKind::Fields(f) => {
+                        let name = self.class(self.heap.get(*o).class).name.replace('/', ".");
+                        s.push_str(&format!("{name}#{} {:?}", o.raw(), &f[..f.len().min(12)]));
+                    }
+                    _ => s.push_str(&self.class(self.heap.get(*o).class).name.replace('/', ".")),
+                },
+                Value::Ref(None) => s.push_str("null"),
+                Value::Int(x) => s.push_str(&x.to_string()),
+                Value::Long(x) => s.push_str(&x.to_string()),
+                other => s.push_str(&format!("{other:?}")),
+            }
+        }
+        s.push_str(")
+");
+        for f in t.frames.iter().rev().take(4) {
+            let m = self.method(f.method);
+            s.push_str(&format!("    from {}.{}{} pc={}
+", self.class(f.method.class).name, m.name, m.desc, f.pc));
+        }
+        self.err_buf.push_str(&s);
+    }
+
+    /// Debugging: report writes to the fields in `VmConfig::watch_fields` ("pkg.Class.field"),
+    /// both through their own field reference and through any reference hitting the same slot.
+    #[cold]
+    fn watch_putfield(&mut self, t: &Thread, ctx: ClassId, idx: u16, o: ObjId, slot: usize, v: Value) {
+        let Ok((cn, name, _)) = self.class(ctx).member_ref(idx) else { return };
+        let by_ref = format!("{}.{name}", cn.replace('/', "."));
+        let oc = self.heap.get(o).class;
+        let ocn = self.class(oc).name.replace('/', ".");
+        let hit = self.config.watch_fields.iter().any(|w| {
+            *w == by_ref
+                || w.rsplit_once('.').is_some_and(|(c, f)| c == ocn && self.instance_field_slot(oc, f) == Some(slot))
+        });
+        if !hit {
+            return;
+        }
+        let mut s = format!("[putfield] {by_ref} slot {slot} on {ocn}#{} = {v:?}
+", o.raw());
+        for f in t.frames.iter().rev().take(4) {
+            let m = self.method(f.method);
+            s.push_str(&format!("    from {}.{}{} pc={}
+", self.class(f.method.class).name, m.name, m.desc, f.pc));
+        }
+        self.err_buf.push_str(&s);
+    }
+
+    /// Debugging: print every exception as it is thrown, with where.
+    #[cold]
+    fn trace_throw(&mut self, t: &Thread, ex: ObjId) {
+        let name = self.class(self.heap.get(ex).class).name.replace('/', ".");
+        let msg = match &self.heap.get(ex).kind {
+            ObjKind::Fields(f) => match f.first() {
+                Some(Value::Ref(Some(m))) => match &self.heap.get(*m).kind {
+                    ObjKind::Str(s) => format!(": {}", s.to_string_lossy()),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        let mut s = format!("[throw] {name}{msg} (thread {})
+", t.id);
+        for f in t.frames.iter().rev().take(6) {
+            let m = self.method(f.method);
+            s.push_str(&format!("    at {}.{}{} pc={}
+", self.class(f.method.class).name, m.name, m.desc, f.pc));
+        }
+        self.err_buf.push_str(&s);
+    }
+
+    /// Profiling: record the running method and instruction (every 1024 instructions).
+    #[cold]
+    fn sample(&mut self, t: &Thread) {
+        let Some(f) = t.frames.last() else { return };
+        let op = f.code.insns.get(f.pc as usize).map(|i| {
+            let s = format!("{i:?}");
+            s.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string()
+        });
+        if let Some(p) = self.prof.as_mut() {
+            *p.methods.entry(f.method).or_default() += 1;
+            if let Some(op) = op {
+                *p.ops.entry(op).or_default() += 1;
+            }
+        }
+    }
+
+    pub(crate) fn report_uncaught(&mut self, t: &mut Thread, ex: ObjId) {
+        let text = self.throwable_to_string(t, ex);
+        self.err_buf.push_str("Uncaught exception: ");
+        self.err_buf.push_str(&text);
+        self.err_buf.push('\n');
+    }
+
+    pub(crate) fn throwable_to_string(&mut self, t: &mut Thread, ex: ObjId) -> String {
+        let sel = self.sel_to_string;
+        let class = self.heap.get(ex).class;
+        if let Some(m) = self.find_virtual(class, sel) {
+            if let Ok(Some(Value::Ref(Some(s)))) = self.invoke_nested(t, m, &[Value::Ref(Some(ex))]) {
+                if let ObjKind::Str(js) = &self.heap.get(s).kind {
+                    return js.to_string_lossy();
+                }
+            }
+        }
+        self.class(class).name.replace('/', ".")
+    }
+
+    // ---- array helpers ----
+
+    fn array_class_for(&mut self, ty: ArrTy) -> Result<ClassId, VmError> {
+        let k = ty as usize;
+        if k < 9 {
+            if let Some(c) = self.prim_array_classes[k] {
+                return Ok(c);
+            }
+        }
+        let c = self.load_class(match ty {
+            ArrTy::Int => "[I",
+            ArrTy::Long => "[J",
+            ArrTy::Float => "[F",
+            ArrTy::Double => "[D",
+            ArrTy::Byte => "[B",
+            ArrTy::Bool => "[Z",
+            ArrTy::Char => "[C",
+            ArrTy::Short => "[S",
+            ArrTy::Ref => "[Ljava/lang/Object;",
+        })?;
+        if k < 9 {
+            self.prim_array_classes[k] = Some(c);
+        }
+        Ok(c)
+    }
+
+    pub(crate) fn new_prim_array(&mut self, ty: ArrTy, n: i32) -> JResult<ObjId> {
+        if n < 0 {
+            return Err(self.throw("java/lang/NegativeArraySizeException", Some(&n.to_string())));
+        }
+        let n = n as usize;
+        let c = self.array_class_for(ty)?;
+        let kind = match ty {
+            ArrTy::Int => ObjKind::ArrI(vec![0; n].into()),
+            ArrTy::Long => ObjKind::ArrJ(vec![0; n].into()),
+            ArrTy::Float => ObjKind::ArrF(vec![0.0; n].into()),
+            ArrTy::Double => ObjKind::ArrD(vec![0.0; n].into()),
+            ArrTy::Byte | ArrTy::Bool => ObjKind::ArrB(vec![0; n].into()),
+            ArrTy::Char => ObjKind::ArrC(vec![0; n].into()),
+            ArrTy::Short => ObjKind::ArrS(vec![0; n].into()),
+            ArrTy::Ref => ObjKind::ArrRef(vec![None; n].into()),
+        };
+        Ok(self.heap.alloc(c, kind))
+    }
+
+    /// Allocate an array of class `array_class` (e.g. `[[I`) with the given dimensions.
+    fn new_multi_array(&mut self, array_class: ClassId, dims: &[i32]) -> JResult<ObjId> {
+        let n = dims[0];
+        if n < 0 {
+            return Err(self.throw("java/lang/NegativeArraySizeException", Some(&n.to_string())));
+        }
+        let elem = self.class(array_class).array_elem;
+        match elem {
+            Some(ArrayElem::Prim(p)) => {
+                let ty = match p {
+                    b'I' => ArrTy::Int,
+                    b'J' => ArrTy::Long,
+                    b'F' => ArrTy::Float,
+                    b'D' => ArrTy::Double,
+                    b'B' => ArrTy::Byte,
+                    b'Z' => ArrTy::Bool,
+                    b'C' => ArrTy::Char,
+                    _ => ArrTy::Short,
+                };
+                self.new_prim_array(ty, n)
+            }
+            Some(ArrayElem::Ref(ec)) => {
+                let mut items: Vec<Ref> = vec![None; n as usize];
+                if dims.len() > 1 {
+                    for item in items.iter_mut() {
+                        *item = Some(self.new_multi_array(ec, &dims[1..])?);
+                    }
+                }
+                Ok(self.heap.alloc(array_class, ObjKind::ArrRef(items.into())))
+            }
+            None => bad("multianewarray on a non-array class"),
+        }
+    }
+
+    fn aioobe(&mut self, i: i32) -> Flow {
+        self.throw("java/lang/ArrayIndexOutOfBoundsException", Some(&i.to_string()))
+    }
+
+    // ---- the instruction loop ----
+
+    #[inline(always)]
+    fn step(&mut self, t: &mut Thread) -> JResult<()> {
+        let fi = t.frames.len() - 1;
+        let (insn, ctx) = {
+            let f = &mut t.frames[fi];
+            let Some(&insn) = f.code.insns.get(f.pc as usize) else {
+                return bad("fell off the end of the code");
+            };
+            f.pc += 1;
+            (insn, f.method.class)
+        };
+        macro_rules! jump {
+            ($target:expr) => {{
+                t.frames[fi].pc = $target;
+            }};
+        }
+        macro_rules! local_index {
+            ($i:expr) => {{
+                let f = &t.frames[fi];
+                let idx = f.base as usize + $i as usize;
+                if idx >= f.sp_base as usize {
+                    return bad("local variable index out of range");
+                }
+                idx
+            }};
+        }
+        macro_rules! null_check {
+            ($r:expr) => {
+                match $r {
+                    Some(o) => o,
+                    None => return Err(self.npe()),
+                }
+            };
+        }
+        match insn {
+            Insn::Nop => {}
+            Insn::AconstNull => t.push(Value::NULL),
+            Insn::Iconst(v) => t.push(Value::Int(v)),
+            Insn::Lconst(v) => t.push(Value::Long(v as i64)),
+            Insn::Fconst(v) => t.push(Value::Float(v as f32)),
+            Insn::Dconst(v) => t.push(Value::Double(v as f64)),
+            Insn::Ldc(idx) | Insn::Ldc2(idx) => {
+                let v = self.load_constant(ctx, idx)?;
+                t.push(v);
+            }
+            Insn::Load(i) => {
+                let idx = local_index!(i);
+                let v = t.values[idx];
+                t.push(v);
+            }
+            Insn::Load2(a, b) => {
+                let (ia, ib) = (local_index!(a), local_index!(b));
+                t.frames[fi].pc += 1;
+                let (va, vb) = (t.values[ia], t.values[ib]);
+                t.push(va);
+                t.push(vb);
+            }
+            Insn::LoadField(a, idx) => {
+                let ia = local_index!(a);
+                // Point past the GetField first: an exception must be raised "at" it.
+                t.frames[fi].pc += 1;
+                let slot = self.resolve_instance_field(ctx, idx)? as usize;
+                let o = null_check!(t.values[ia].as_ref()?);
+                match &self.heap.get(o).kind {
+                    ObjKind::Fields(f) if slot < f.len() => t.push(f[slot]),
+                    _ => return bad("getfield on an object without that field"),
+                }
+            }
+            Insn::Store(i) => {
+                let v = t.pop()?;
+                let idx = local_index!(i);
+                t.values[idx] = v;
+                if v.is_wide() {
+                    let idx2 = local_index!(i as usize + 1);
+                    t.values[idx2] = Value::Top;
+                }
+            }
+            Insn::ArrLoad(ty) => {
+                let i = t.pop_i()?;
+                let arr = null_check!(t.pop_r()?);
+                let v = match (&self.heap.get(arr).kind, ty) {
+                    (ObjKind::ArrI(a), ArrTy::Int) => a.get(i as usize).map(|&x| Value::Int(x)),
+                    (ObjKind::ArrB(a), ArrTy::Byte | ArrTy::Bool) => a.get(i as usize).map(|&x| Value::Int(x as i32)),
+                    (ObjKind::ArrC(a), ArrTy::Char) => a.get(i as usize).map(|&x| Value::Int(x as i32)),
+                    (ObjKind::ArrS(a), ArrTy::Short) => a.get(i as usize).map(|&x| Value::Int(x as i32)),
+                    (ObjKind::ArrJ(a), ArrTy::Long) => a.get(i as usize).map(|&x| Value::Long(x)),
+                    (ObjKind::ArrF(a), ArrTy::Float) => a.get(i as usize).map(|&x| Value::Float(x)),
+                    (ObjKind::ArrD(a), ArrTy::Double) => a.get(i as usize).map(|&x| Value::Double(x)),
+                    (ObjKind::ArrRef(a), ArrTy::Ref) => a.get(i as usize).map(|&x| Value::Ref(x)),
+                    _ => return bad(format!("array load {ty:?} on wrong array type")),
+                };
+                match v {
+                    Some(v) if i >= 0 => t.push(v),
+                    _ => return Err(self.aioobe(i)),
+                }
+            }
+            Insn::ArrStore(ty) => {
+                let v = t.pop()?;
+                let i = t.pop_i()?;
+                let arr = null_check!(t.pop_r()?);
+                if ty == ArrTy::Ref {
+                    if let Value::Ref(Some(o)) = v {
+                        let ac = self.heap.get(arr).class;
+                        if let Some(ArrayElem::Ref(ec)) = self.class(ac).array_elem {
+                            let oc = self.heap.get(o).class;
+                            if !self.is_assignable(oc, ec) {
+                                let n = self.class(oc).name.replace('/', ".");
+                                return Err(self.throw("java/lang/ArrayStoreException", Some(&n)));
+                            }
+                        }
+                    }
+                }
+                let ok = {
+                    let kind = &mut self.heap.get_mut(arr).kind;
+                    let iu = i as usize;
+                    macro_rules! st {
+                        ($a:expr, $x:expr) => {
+                            if i >= 0 && iu < $a.len() {
+                                $a[iu] = $x;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                    }
+                    match (kind, ty) {
+                        (ObjKind::ArrI(a), ArrTy::Int) => st!(a, v.as_int()?),
+                        (ObjKind::ArrB(a), ArrTy::Byte | ArrTy::Bool) => st!(a, v.as_int()? as i8),
+                        (ObjKind::ArrC(a), ArrTy::Char) => st!(a, v.as_int()? as u16),
+                        (ObjKind::ArrS(a), ArrTy::Short) => st!(a, v.as_int()? as i16),
+                        (ObjKind::ArrJ(a), ArrTy::Long) => st!(a, v.as_long()?),
+                        (ObjKind::ArrF(a), ArrTy::Float) => st!(a, v.as_float()?),
+                        (ObjKind::ArrD(a), ArrTy::Double) => st!(a, v.as_double()?),
+                        (ObjKind::ArrRef(a), ArrTy::Ref) => st!(a, v.as_ref()?),
+                        _ => return bad(format!("array store {ty:?} on wrong array type")),
+                    }
+                };
+                if !ok {
+                    return Err(self.aioobe(i));
+                }
+            }
+            Insn::Pop => {
+                t.pop()?;
+            }
+            Insn::Pop2 => {
+                if !t.pop()?.is_wide() {
+                    t.pop()?;
+                }
+            }
+            Insn::Dup => {
+                let v = t.peek(0)?;
+                t.push(v);
+            }
+            Insn::DupX1 => {
+                let v1 = t.pop()?;
+                let v2 = t.pop()?;
+                t.push(v1);
+                t.push(v2);
+                t.push(v1);
+            }
+            Insn::DupX2 => {
+                let v1 = t.pop()?;
+                let v2 = t.pop()?;
+                if v2.is_wide() {
+                    t.push(v1);
+                    t.push(v2);
+                    t.push(v1);
+                } else {
+                    let v3 = t.pop()?;
+                    t.push(v1);
+                    t.push(v3);
+                    t.push(v2);
+                    t.push(v1);
+                }
+            }
+            Insn::Dup2 => {
+                let v1 = t.peek(0)?;
+                if v1.is_wide() {
+                    t.push(v1);
+                } else {
+                    let v2 = t.peek(1)?;
+                    t.push(v2);
+                    t.push(v1);
+                }
+            }
+            Insn::Dup2X1 => {
+                let v1 = t.pop()?;
+                if v1.is_wide() {
+                    let v2 = t.pop()?;
+                    t.push(v1);
+                    t.push(v2);
+                    t.push(v1);
+                } else {
+                    let v2 = t.pop()?;
+                    let v3 = t.pop()?;
+                    t.push(v2);
+                    t.push(v1);
+                    t.push(v3);
+                    t.push(v2);
+                    t.push(v1);
+                }
+            }
+            Insn::Dup2X2 => {
+                let v1 = t.pop()?;
+                if v1.is_wide() {
+                    let v2 = t.pop()?;
+                    if v2.is_wide() {
+                        t.push(v1);
+                        t.push(v2);
+                        t.push(v1);
+                    } else {
+                        let v3 = t.pop()?;
+                        t.push(v1);
+                        t.push(v3);
+                        t.push(v2);
+                        t.push(v1);
+                    }
+                } else {
+                    let v2 = t.pop()?;
+                    let v3 = t.pop()?;
+                    if v3.is_wide() {
+                        t.push(v2);
+                        t.push(v1);
+                        t.push(v3);
+                        t.push(v2);
+                        t.push(v1);
+                    } else {
+                        let v4 = t.pop()?;
+                        t.push(v2);
+                        t.push(v1);
+                        t.push(v4);
+                        t.push(v3);
+                        t.push(v2);
+                        t.push(v1);
+                    }
+                }
+            }
+            Insn::Swap => {
+                let v1 = t.pop()?;
+                let v2 = t.pop()?;
+                t.push(v1);
+                t.push(v2);
+            }
+            Insn::IBin(op) => {
+                let b = t.pop_i()?;
+                let a = t.pop_i()?;
+                let r = match op {
+                    IOp::Add => a.wrapping_add(b),
+                    IOp::Sub => a.wrapping_sub(b),
+                    IOp::Mul => a.wrapping_mul(b),
+                    IOp::Div | IOp::Rem if b == 0 => {
+                        return Err(self.throw("java/lang/ArithmeticException", Some("/ by zero")))
+                    }
+                    IOp::Div => a.wrapping_div(b),
+                    IOp::Rem => a.wrapping_rem(b),
+                    IOp::Shl => a.wrapping_shl(b as u32),
+                    IOp::Shr => a.wrapping_shr(b as u32),
+                    IOp::Ushr => ((a as u32).wrapping_shr(b as u32)) as i32,
+                    IOp::And => a & b,
+                    IOp::Or => a | b,
+                    IOp::Xor => a ^ b,
+                };
+                t.push(Value::Int(r));
+            }
+            Insn::LBin(op) => {
+                let r = match op {
+                    IOp::Shl | IOp::Shr | IOp::Ushr => {
+                        let s = t.pop_i()? as u32;
+                        let a = t.pop_l()?;
+                        match op {
+                            IOp::Shl => a.wrapping_shl(s),
+                            IOp::Shr => a.wrapping_shr(s),
+                            _ => ((a as u64).wrapping_shr(s)) as i64,
+                        }
+                    }
+                    _ => {
+                        let b = t.pop_l()?;
+                        let a = t.pop_l()?;
+                        match op {
+                            IOp::Add => a.wrapping_add(b),
+                            IOp::Sub => a.wrapping_sub(b),
+                            IOp::Mul => a.wrapping_mul(b),
+                            IOp::Div | IOp::Rem if b == 0 => {
+                                return Err(self.throw("java/lang/ArithmeticException", Some("/ by zero")))
+                            }
+                            IOp::Div => a.wrapping_div(b),
+                            IOp::Rem => a.wrapping_rem(b),
+                            IOp::And => a & b,
+                            IOp::Or => a | b,
+                            _ => a ^ b,
+                        }
+                    }
+                };
+                t.push(Value::Long(r));
+            }
+            Insn::FBin(op) => {
+                let b = t.pop_f()?;
+                let a = t.pop_f()?;
+                t.push(Value::Float(match op {
+                    FOp::Add => a + b,
+                    FOp::Sub => a - b,
+                    FOp::Mul => a * b,
+                    FOp::Div => a / b,
+                    FOp::Rem => a % b,
+                }));
+            }
+            Insn::DBin(op) => {
+                let b = t.pop_d()?;
+                let a = t.pop_d()?;
+                t.push(Value::Double(match op {
+                    FOp::Add => a + b,
+                    FOp::Sub => a - b,
+                    FOp::Mul => a * b,
+                    FOp::Div => a / b,
+                    FOp::Rem => a % b,
+                }));
+            }
+            Insn::INeg => {
+                let a = t.pop_i()?;
+                t.push(Value::Int(a.wrapping_neg()));
+            }
+            Insn::LNeg => {
+                let a = t.pop_l()?;
+                t.push(Value::Long(a.wrapping_neg()));
+            }
+            Insn::FNeg => {
+                let a = t.pop_f()?;
+                t.push(Value::Float(-a));
+            }
+            Insn::DNeg => {
+                let a = t.pop_d()?;
+                t.push(Value::Double(-a));
+            }
+            Insn::Iinc(i, d) => {
+                let idx = local_index!(i);
+                let v = t.values[idx].as_int()?;
+                t.values[idx] = Value::Int(v.wrapping_add(d as i32));
+            }
+            Insn::Conv(c) => {
+                let v = t.pop()?;
+                t.push(match c {
+                    Conv::I2L => Value::Long(v.as_int()? as i64),
+                    Conv::I2F => Value::Float(v.as_int()? as f32),
+                    Conv::I2D => Value::Double(v.as_int()? as f64),
+                    Conv::L2I => Value::Int(v.as_long()? as i32),
+                    Conv::L2F => Value::Float(v.as_long()? as f32),
+                    Conv::L2D => Value::Double(v.as_long()? as f64),
+                    Conv::F2I => Value::Int(v.as_float()? as i32),
+                    Conv::F2L => Value::Long(v.as_float()? as i64),
+                    Conv::F2D => Value::Double(v.as_float()? as f64),
+                    Conv::D2I => Value::Int(v.as_double()? as i32),
+                    Conv::D2L => Value::Long(v.as_double()? as i64),
+                    Conv::D2F => Value::Float(v.as_double()? as f32),
+                    Conv::I2B => Value::Int(v.as_int()? as i8 as i32),
+                    Conv::I2C => Value::Int(v.as_int()? as u16 as i32),
+                    Conv::I2S => Value::Int(v.as_int()? as i16 as i32),
+                });
+            }
+            Insn::Lcmp => {
+                let b = t.pop_l()?;
+                let a = t.pop_l()?;
+                t.push(Value::Int((a > b) as i32 - (a < b) as i32));
+            }
+            Insn::Fcmp(g) => {
+                let b = t.pop_f()?;
+                let a = t.pop_f()?;
+                let r = if a.is_nan() || b.is_nan() { if g { 1 } else { -1 } } else { (a > b) as i32 - (a < b) as i32 };
+                t.push(Value::Int(r));
+            }
+            Insn::Dcmp(g) => {
+                let b = t.pop_d()?;
+                let a = t.pop_d()?;
+                let r = if a.is_nan() || b.is_nan() { if g { 1 } else { -1 } } else { (a > b) as i32 - (a < b) as i32 };
+                t.push(Value::Int(r));
+            }
+            Insn::If(c, target) => {
+                if cond(c, t.pop_i()?) {
+                    jump!(target);
+                }
+            }
+            Insn::IfICmp(c, target) => {
+                let b = t.pop_i()?;
+                let a = t.pop_i()?;
+                if cond(c, (a > b) as i32 - (a < b) as i32) {
+                    jump!(target);
+                }
+            }
+            Insn::IfACmp(eq, target) => {
+                let b = t.pop_r()?;
+                let a = t.pop_r()?;
+                if (a == b) == eq {
+                    jump!(target);
+                }
+            }
+            Insn::IfNull(is_null, target) => {
+                if t.pop_r()?.is_none() == is_null {
+                    jump!(target);
+                }
+            }
+            Insn::Goto(target) => jump!(target),
+            Insn::Jsr(target) => {
+                let ret = t.frames[fi].pc;
+                t.push(Value::RetAddr(ret));
+                jump!(target);
+            }
+            Insn::Ret(i) => {
+                let idx = local_index!(i);
+                match t.values[idx] {
+                    Value::RetAddr(a) => jump!(a),
+                    _ => return bad("ret on a non-address local"),
+                }
+            }
+            Insn::TableSwitch(s) | Insn::LookupSwitch(s) => {
+                let key = t.pop_i()?;
+                let target = match t.frames[fi].code.switches.get(s as usize) {
+                    Some(Switch::Table { low, default, targets }) => {
+                        let off = key as i64 - *low as i64;
+                        if off >= 0 && (off as usize) < targets.len() {
+                            targets[off as usize]
+                        } else {
+                            *default
+                        }
+                    }
+                    Some(Switch::Lookup { default, pairs }) => {
+                        match pairs.binary_search_by_key(&key, |p| p.0) {
+                            Ok(i) => pairs[i].1,
+                            Err(_) => pairs.iter().find(|p| p.0 == key).map(|p| p.1).unwrap_or(*default),
+                        }
+                    }
+                    None => return bad("bad switch index"),
+                };
+                jump!(target);
+            }
+            Insn::Return | Insn::ReturnValue => {
+                let rv = if matches!(insn, Insn::ReturnValue) { Some(t.pop()?) } else { None };
+                let f = t.frames.pop().expect("frame");
+                t.values.truncate(f.base as usize);
+                if let Some(v) = rv {
+                    t.push(v);
+                }
+                if let Some(o) = f.sync {
+                    self.monitor_exit(t, o)?;
+                }
+                if f.is_clinit {
+                    self.class_mut(f.method.class).init = InitState::Done;
+                }
+            }
+            Insn::GetStatic(idx) => {
+                let (c, slot) = self.resolve_static_field(ctx, idx)?;
+                if !self.ensure_init(t, c)? {
+                    t.frames[fi].pc -= 1;
+                    return Ok(());
+                }
+                let v = self.class(c).statics[slot as usize];
+                t.push(v);
+            }
+            Insn::PutStatic(idx) => {
+                let (c, slot) = self.resolve_static_field(ctx, idx)?;
+                if !self.ensure_init(t, c)? {
+                    t.frames[fi].pc -= 1;
+                    return Ok(());
+                }
+                let v = t.pop()?;
+                self.class_mut(c).statics[slot as usize] = v;
+            }
+            Insn::GetField(idx) => {
+                let slot = self.resolve_instance_field(ctx, idx)? as usize;
+                let o = null_check!(t.pop_r()?);
+                match &self.heap.get(o).kind {
+                    ObjKind::Fields(f) if slot < f.len() => t.push(f[slot]),
+                    _ => return bad("getfield on an object without that field"),
+                }
+            }
+            Insn::PutField(idx) => {
+                let slot = self.resolve_instance_field(ctx, idx)? as usize;
+                let v = t.pop()?;
+                let o = null_check!(t.pop_r()?);
+                if !self.config.watch_fields.is_empty() {
+                    self.watch_putfield(t, ctx, idx, o, slot, v);
+                }
+                match &mut self.heap.get_mut(o).kind {
+                    ObjKind::Fields(f) if slot < f.len() => f[slot] = v,
+                    _ => return bad("putfield on an object without that field"),
+                }
+            }
+            Insn::InvokeVirtual(idx) | Insn::InvokeInterface(idx) => {
+                let r = self.resolve_virtual(ctx, idx)?;
+                let m = match r {
+                    Resolved::Direct(m) => {
+                        let n = self.method(m).n_args as usize;
+                        null_check!(t.peek(n - 1)?.as_ref()?);
+                        m
+                    }
+                    Resolved::Virtual(slot, n) => {
+                        let recv = null_check!(t.peek(n as usize - 1)?.as_ref()?);
+                        let rc = self.heap.get(recv).class;
+                        match self.class(rc).vtable.get(slot as usize) {
+                            Some(&m) => m,
+                            None => return bad("vtable slot out of range"),
+                        }
+                    }
+                    Resolved::BySelector(sel, n) => {
+                        let recv = null_check!(t.peek(n as usize - 1)?.as_ref()?);
+                        let rc = self.heap.get(recv).class;
+                        match self.find_virtual(rc, sel).or_else(|| self.find_method_in_hierarchy(rc, sel)) {
+                            Some(m) => m,
+                            None => {
+                                let name = self.class(rc).name.replace('/', ".");
+                                return Err(self.throw("java/lang/AbstractMethodError", Some(&name)));
+                            }
+                        }
+                    }
+                    _ => return bad("bad virtual resolution"),
+                };
+                self.invoke(t, m)?;
+            }
+            Insn::InvokeSpecial(idx) => {
+                let m = self.resolve_method(ctx, idx)?;
+                let n = self.method(m).n_args as usize;
+                null_check!(t.peek(n - 1)?.as_ref()?);
+                self.invoke(t, m)?;
+            }
+            Insn::InvokeStatic(idx) => {
+                let m = self.resolve_method(ctx, idx)?;
+                if !self.ensure_init(t, m.class)? {
+                    t.frames[fi].pc -= 1;
+                    return Ok(());
+                }
+                self.invoke(t, m)?;
+            }
+            Insn::New(idx) => {
+                let c = self.resolve_class(ctx, idx)?;
+                if self.class(c).flags & (ACC_ABSTRACT | ACC_INTERFACE) != 0 {
+                    let n = self.class(c).name.replace('/', ".");
+                    return Err(self.throw("java/lang/InstantiationError", Some(&n)));
+                }
+                if !self.ensure_init(t, c)? {
+                    t.frames[fi].pc -= 1;
+                    return Ok(());
+                }
+                let o = self.alloc_instance(c);
+                t.push(Value::Ref(Some(o)));
+            }
+            Insn::NewArray(ty) => {
+                let n = t.pop_i()?;
+                let o = self.new_prim_array(ty, n)?;
+                t.push(Value::Ref(Some(o)));
+            }
+            Insn::ANewArray(idx) => {
+                let ec = self.resolve_class(ctx, idx)?;
+                let n = t.pop_i()?;
+                if n < 0 {
+                    return Err(self.throw("java/lang/NegativeArraySizeException", Some(&n.to_string())));
+                }
+                let ac = self.array_class_of(ec)?;
+                let o = self.heap.alloc(ac, ObjKind::ArrRef(vec![None; n as usize].into()));
+                t.push(Value::Ref(Some(o)));
+            }
+            Insn::MultiANewArray(idx, dims) => {
+                let ac = self.resolve_class(ctx, idx)?;
+                let mut counts = vec![0i32; dims as usize];
+                for i in (0..dims as usize).rev() {
+                    counts[i] = t.pop_i()?;
+                }
+                if counts.is_empty() {
+                    return bad("multianewarray with zero dimensions");
+                }
+                let o = self.new_multi_array(ac, &counts)?;
+                t.push(Value::Ref(Some(o)));
+            }
+            Insn::ArrayLength => {
+                let o = null_check!(t.pop_r()?);
+                let n = match &self.heap.get(o).kind {
+                    ObjKind::ArrI(a) => a.len(),
+                    ObjKind::ArrJ(a) => a.len(),
+                    ObjKind::ArrF(a) => a.len(),
+                    ObjKind::ArrD(a) => a.len(),
+                    ObjKind::ArrB(a) => a.len(),
+                    ObjKind::ArrC(a) => a.len(),
+                    ObjKind::ArrS(a) => a.len(),
+                    ObjKind::ArrRef(a) => a.len(),
+                    _ => return bad("arraylength on a non-array"),
+                };
+                t.push(Value::Int(n as i32));
+            }
+            Insn::Athrow => {
+                let o = null_check!(t.pop_r()?);
+                return Err(Flow::Throw(o));
+            }
+            Insn::CheckCast(idx) => {
+                if let Some(o) = t.peek(0)?.as_ref()? {
+                    let c = self.resolve_class(ctx, idx)?;
+                    let oc = self.heap.get(o).class;
+                    if !self.is_assignable(oc, c) {
+                        let msg = format!(
+                            "{} cannot be cast to {}",
+                            self.class(oc).name.replace('/', "."),
+                            self.class(c).name.replace('/', ".")
+                        );
+                        return Err(self.throw("java/lang/ClassCastException", Some(&msg)));
+                    }
+                }
+            }
+            Insn::InstanceOf(idx) => {
+                let r = match t.pop_r()? {
+                    Some(o) => {
+                        let c = self.resolve_class(ctx, idx)?;
+                        let oc = self.heap.get(o).class;
+                        self.is_assignable(oc, c) as i32
+                    }
+                    None => 0,
+                };
+                t.push(Value::Int(r));
+            }
+            Insn::MonitorEnter => {
+                let o = null_check!(t.pop_r()?);
+                self.monitor_enter(t, o)?;
+            }
+            Insn::MonitorExit => {
+                let o = null_check!(t.pop_r()?);
+                self.monitor_exit(t, o)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_constant(&mut self, ctx: ClassId, idx: u16) -> JResult<Value> {
+        if let Some(Resolved::String(o)) = self.class(ctx).resolved.get(idx as usize) {
+            return Ok(Value::Ref(Some(*o)));
+        }
+        let c = self.class(ctx).constants.get(idx as usize).cloned();
+        Ok(match c {
+            Some(Constant::Integer(i)) => Value::Int(i),
+            Some(Constant::Float(f)) => Value::Float(f),
+            Some(Constant::Long(l)) => Value::Long(l.i64()),
+            Some(Constant::Double(d)) => Value::Double(d.f64()),
+            Some(Constant::String(u)) => {
+                let s = self.class(ctx).utf8(u)?.to_owned();
+                let o = self.intern(JStr::from_str(&s));
+                self.class_mut(ctx).resolved[idx as usize] = Resolved::String(o);
+                Value::Ref(Some(o))
+            }
+            Some(Constant::Class(_)) => {
+                let c = self.resolve_class(ctx, idx)?;
+                Value::Ref(Some(self.class_object(c)))
+            }
+            _ => return bad(format!("ldc of unsupported constant {idx}")),
+        })
+    }
+}
