@@ -59,6 +59,8 @@ pub struct Options {
     /// Real-time runs: use at most this share of one CPU core (e.g. 0.5), sleeping when the
     /// game would use more. None: no limit.
     pub cpu_limit: Option<f64>,
+    /// Stop with an error when this process uses more memory (KB, see control::memory_kb).
+    pub max_memory_kb: Option<u64>,
 }
 
 /// What a run produced.
@@ -135,6 +137,7 @@ pub fn run(
     let wall = std::time::Instant::now();
     // CPU limit: busy time spent in the VM within the current window.
     let (mut busy, mut window) = (std::time::Duration::ZERO, std::time::Instant::now());
+    let mut next_mem_check = std::time::Instant::now();
     let realtime = opts.realtime || live.is_some() || ctl.is_some();
     let mut clock = control::Clock::new();
     // Frames per second, measured over the last second.
@@ -236,6 +239,14 @@ pub fn run(
         if clock.paused() {
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
+        }
+        if let Some(max) = opts.max_memory_kb {
+            if std::time::Instant::now() >= next_mem_check {
+                next_mem_check = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                if let Some(kb) = control::memory_kb().filter(|&kb| kb > max) {
+                    return Err(format!("memory limit: the emulator uses {} MB, the limit is {} MB", kb / 1024, max / 1024));
+                }
+            }
         }
         let t0 = std::time::Instant::now();
         let wake = vm.run_until(now, &mut host).map_err(|e| format!("vm error at {now} ms: {e}"))?;

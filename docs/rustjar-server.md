@@ -36,6 +36,7 @@ rustjar-server run [tùy chọn] game.jar
   --keep-alive      game lỗi hoặc tự thoát thì tự chạy lại (vẫn save cũ), chờ 2 s, 4 s, 8 s…
                     tối đa 5 phút giữa các lần; chỉ dừng hẳn khi nhận quit
   --cpu-limit N     dùng tối đa N% một nhân CPU (chạy theo đồng hồ thật); vượt thì bị chậm lại
+  --max-memory MB   RAM của cả tiến trình giả lập vượt MB thì dừng (có --keep-alive thì chạy lại)
   --max-heap MB     dữ liệu sống của game vượt MB thì dừng (có --keep-alive thì chạy lại).
                     Mặc định không giới hạn: game mod nặng vài chục MB là bình thường
   --paint-fps N     chỉ gọi paint() của game tối đa N lần / giây (tiết kiệm CPU khi không ai xem;

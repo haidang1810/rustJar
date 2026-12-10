@@ -228,7 +228,7 @@ fn run_midlet(args: &[String]) {
     if let Err(e) = vm.start_midlet(midlet.as_deref()) {
         fail(e);
     }
-    let opts = headless::Options { run_ms, out: Some(out), every_ms: every, realtime, game: game.clone(), cpu_limit: None };
+    let opts = headless::Options { run_ms, out: Some(out), every_ms: every, realtime, game: game.clone(), cpu_limit: None, max_memory_kb: None };
     let profile = std::env::var_os("J2ME_PROFILE").is_some();
     let mut next_mem = 0u64;
     let mut mem_report = |vm: &Vm, now: u64| {

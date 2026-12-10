@@ -36,6 +36,8 @@ fn usage() -> ! {
          --cpu-limit N     use at most N% of one CPU core (real-time runs)
          --max-heap MB     stop (or restart with --keep-alive) a game whose live data
                            grows above MB
+         --max-memory MB   stop (or restart with --keep-alive) when the whole emulator
+                           process uses more than MB of memory
          --stdin           read commands from stdin, one per line:
                              tap X Y | key CODE | type TEXT | shot FILE | save FILE | load FILE | quit
        rustjar-server compat [--ms N] [--out DIR] [--realtime] [--jobs N] <jar or directory>...
@@ -63,7 +65,7 @@ fn run(args: &[String]) {
     let mut config = VmConfig { epoch_ms: j2me_host::epoch_ms(), ..VmConfig::default() };
     let (mut jar, mut midlet, mut out, mut saves) = (None, None, None, None);
     let (mut run_ms, mut every, mut realtime, mut stdin, mut ctl) = (u64::MAX, 0u64, false, false, false);
-    let (mut keep_alive, mut cpu_limit) = (false, None);
+    let (mut keep_alive, mut cpu_limit, mut max_memory_kb) = (false, None, None);
     let mut script = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -87,6 +89,7 @@ fn run(args: &[String]) {
                 let pct: f64 = val().trim_end_matches('%').parse().unwrap_or_else(|_| usage());
                 cpu_limit = Some((pct / 100.0).clamp(0.01, 64.0));
             }
+            "--max-memory" => max_memory_kb = Some(val().parse::<u64>().unwrap_or_else(|_| usage()) * 1024),
             "--max-heap" => config.max_heap_bytes = val().parse::<usize>().unwrap_or_else(|_| usage()) << 20,
             "--paint-fps" => {
                 let fps: u64 = val().parse().unwrap_or_else(|_| usage());
@@ -125,7 +128,7 @@ fn run(args: &[String]) {
             if ctl && hub.is_none() {
                 hub = Some(j2me_host::control::Hub::start("server", waker).map_err(|e| format!("control: {e}"))?);
             }
-            let opts = headless::Options { run_ms, out: out.clone(), every_ms: every, realtime, game: game.clone(), cpu_limit };
+            let opts = headless::Options { run_ms, out: out.clone(), every_ms: every, realtime, game: game.clone(), cpu_limit, max_memory_kb };
             headless::run(&mut vm, &opts, std::mem::take(&mut script), rx.as_ref(), hub.as_ref(), &mut |_, _| {})
         });
         let why = match result {
