@@ -56,13 +56,19 @@ pub struct Options {
     pub realtime: bool,
     /// Game name (save-state folder, `rustjar-ctl devices`).
     pub game: String,
+    /// Real-time runs: use at most this share of one CPU core (e.g. 0.5), sleeping when the
+    /// game would use more. None: no limit.
+    pub cpu_limit: Option<f64>,
 }
 
 /// What a run produced.
 pub struct Outcome {
     pub ms: u64,
     pub frames: u64,
+    /// The MIDlet ended (notifyDestroyed).
     pub exited: bool,
+    /// A quit command ended the run.
+    pub quit: bool,
 }
 
 struct FrameHost {
@@ -125,7 +131,10 @@ pub fn run(
     let mut next_shot = if opts.every_ms > 0 { opts.every_ms } else { u64::MAX };
     let mut shot_n = 0;
     let mut exited = false;
+    let mut quit = false;
     let wall = std::time::Instant::now();
+    // CPU limit: busy time spent in the VM within the current window.
+    let (mut busy, mut window) = (std::time::Duration::ZERO, std::time::Instant::now());
     let realtime = opts.realtime || live.is_some() || ctl.is_some();
     let mut clock = control::Clock::new();
     // Frames per second, measured over the last second.
@@ -183,6 +192,7 @@ pub fn run(
                     }
                     Cmd::Quit => {
                         req.answer(Reply::ok("bye"));
+                        quit = true;
                         break 'run;
                     }
                     Cmd::Open(_) | Cmd::Restart => Reply::err("not available in rustjar-server: start another run"),
@@ -213,7 +223,10 @@ pub fn run(
                         }
                         Err(e) => eprintln!("[state] {path}: {e}"),
                     },
-                    Command::Quit => break 'run,
+                    Command::Quit => {
+                        quit = true;
+                        break 'run;
+                    }
                 }
             }
         }
@@ -224,7 +237,21 @@ pub fn run(
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
+        let t0 = std::time::Instant::now();
         let wake = vm.run_until(now, &mut host).map_err(|e| format!("vm error at {now} ms: {e}"))?;
+        if let (Some(limit), true) = (opts.cpu_limit, realtime) {
+            busy += t0.elapsed();
+            let span = window.elapsed();
+            // Sleep off what was used above the share, then start a new window now and then.
+            let allowed = span.mul_f64(limit);
+            if busy > allowed {
+                std::thread::sleep((busy - allowed).div_f64(limit).min(std::time::Duration::from_millis(200)));
+            }
+            if span > std::time::Duration::from_secs(2) {
+                busy = std::time::Duration::ZERO;
+                window = std::time::Instant::now();
+            }
+        }
         if fps_at.elapsed().as_millis() >= 1000 {
             fps = (host.frames - fps_frames) as f64 / fps_at.elapsed().as_secs_f64();
             fps_frames = host.frames;
@@ -273,7 +300,7 @@ pub fn run(
     if let Some(out) = &opts.out {
         host.save(out)?;
     }
-    Ok(Outcome { ms: now, frames: host.frames, exited })
+    Ok(Outcome { ms: now, frames: host.frames, exited, quit })
 }
 
 fn numbered(out: &str, n: u32) -> String {

@@ -132,6 +132,9 @@ pub struct VmConfig {
     pub paint_interval_ms: u64,
     /// Skip the pixel work of drawing on the screen (the game's paint code still runs).
     pub skip_screen_pixels: bool,
+    /// Stop with an error when live data stays above this many bytes after a collection
+    /// (0: no limit). Protects a server from a game that leaks memory.
+    pub max_heap_bytes: usize,
     /// After a collection, collect again once the heap grows by live/`gc_growth_div` (and at
     /// least to `gc_min_bytes`). Smaller headroom means less garbage held between collections.
     pub gc_growth_div: usize,
@@ -169,6 +172,7 @@ impl Default for VmConfig {
             gc_min_bytes: 1 << 20,
             paint_interval_ms: 0,
             skip_screen_pixels: false,
+            max_heap_bytes: 0,
             gc_growth_div: 8,
             reported_heap_bytes: 32 << 20,
             epoch_ms: 0,

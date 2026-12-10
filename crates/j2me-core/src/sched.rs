@@ -280,6 +280,14 @@ impl Vm {
             }
             if self.gc_requested || self.heap.bytes > self.gc_next {
                 self.gc();
+                let max = self.config.max_heap_bytes;
+                if max > 0 && self.heap.bytes > max {
+                    return Err(VmError::Unsupported(format!(
+                        "the game uses {:.1} MB of live data, above the {:.1} MB limit",
+                        self.heap.bytes as f64 / 1048576.0,
+                        max as f64 / 1048576.0
+                    )));
+                }
             }
             self.update_waits();
             let n = self.threads.len();

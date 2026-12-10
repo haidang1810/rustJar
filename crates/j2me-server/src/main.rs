@@ -31,6 +31,11 @@ fn usage() -> ! {
          --realtime        follow the wall clock (network games); implied by --stdin
          --saves DIR       keep record stores in DIR (default: in memory, lost at exit)
          --ctl             allow remote control with rustjar-ctl (implies --realtime)
+         --keep-alive      start the game again (same saves) when it crashes or exits;
+                           stops only on quit
+         --cpu-limit N     use at most N% of one CPU core (real-time runs)
+         --max-heap MB     stop (or restart with --keep-alive) a game whose live data
+                           grows above MB
          --stdin           read commands from stdin, one per line:
                              tap X Y | key CODE | type TEXT | shot FILE | save FILE | load FILE | quit
        rustjar-server compat [--ms N] [--out DIR] [--realtime] [--jobs N] <jar or directory>...
@@ -58,6 +63,7 @@ fn run(args: &[String]) {
     let mut config = VmConfig { epoch_ms: j2me_host::epoch_ms(), ..VmConfig::default() };
     let (mut jar, mut midlet, mut out, mut saves) = (None, None, None, None);
     let (mut run_ms, mut every, mut realtime, mut stdin, mut ctl) = (u64::MAX, 0u64, false, false, false);
+    let (mut keep_alive, mut cpu_limit) = (false, None);
     let mut script = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -76,6 +82,12 @@ fn run(args: &[String]) {
             "--realtime" => realtime = true,
             "--stdin" => stdin = true,
             "--ctl" => ctl = true,
+            "--keep-alive" => keep_alive = true,
+            "--cpu-limit" => {
+                let pct: f64 = val().trim_end_matches('%').parse().unwrap_or_else(|_| usage());
+                cpu_limit = Some((pct / 100.0).clamp(0.01, 64.0));
+            }
+            "--max-heap" => config.max_heap_bytes = val().parse::<usize>().unwrap_or_else(|_| usage()) << 20,
             "--paint-fps" => {
                 let fps: u64 = val().parse().unwrap_or_else(|_| usage());
                 config.paint_interval_ms = 1000u64.checked_div(fps).unwrap_or(0);
@@ -96,30 +108,90 @@ fn run(args: &[String]) {
         }
     }
     let jar_path = jar.unwrap_or_else(|| usage());
-    let jar = j2me_host::open_jar(&jar_path).unwrap_or_else(|e| fail(e));
-    if midlet.is_none() {
-        midlet = j2me_host::pick_midlet(&jar).unwrap_or_else(|e| fail(e));
-    }
     let game = jar_path.file_stem().and_then(|s| s.to_str()).unwrap_or("game").to_string();
+    let rx = stdin.then(spawn_stdin_reader);
+    let mut hub: Option<j2me_host::control::Hub> = None;
+    // Restarts in the last hour, for the back-off.
+    let mut restarts: Vec<std::time::Instant> = Vec::new();
+    let mut ran_once = false;
+    loop {
+        let started = start_game(&jar_path, midlet.as_deref(), config.clone(), saves.as_deref());
+        // A jar that never starts is not worth retrying.
+        if let (Err(e), false) = (&started, ran_once) {
+            fail(e);
+        }
+        ran_once = true;
+        let result = started.and_then(|(mut vm, waker)| {
+            if ctl && hub.is_none() {
+                hub = Some(j2me_host::control::Hub::start("server", waker).map_err(|e| format!("control: {e}"))?);
+            }
+            let opts = headless::Options { run_ms, out: out.clone(), every_ms: every, realtime, game: game.clone(), cpu_limit };
+            headless::run(&mut vm, &opts, std::mem::take(&mut script), rx.as_ref(), hub.as_ref(), &mut |_, _| {})
+        });
+        let why = match result {
+            Ok(o) if o.quit => return,
+            Ok(o) if o.exited => "the game exited".to_string(),
+            Ok(_) => return, // --ms elapsed
+            Err(e) => e,
+        };
+        log(&why);
+        if !keep_alive {
+            if why == "the game exited" {
+                return;
+            }
+            fail(why);
+        }
+        // Back off when it keeps failing: 2 s, doubling up to 5 minutes with many restarts.
+        restarts.retain(|t| t.elapsed() < std::time::Duration::from_secs(3600));
+        restarts.push(std::time::Instant::now());
+        let delay = std::time::Duration::from_secs((2u64 << restarts.len().min(8).saturating_sub(1)).min(300));
+        log(&format!("restarting in {} s (restart {} in the last hour)", delay.as_secs(), restarts.len()));
+        // Wait, but keep answering remote commands meanwhile.
+        let until = std::time::Instant::now() + delay;
+        while std::time::Instant::now() < until {
+            for req in hub.as_ref().map(|h| h.poll()).unwrap_or_default() {
+                use j2me_host::control::{Cmd, Reply};
+                let left = until.saturating_duration_since(std::time::Instant::now()).as_secs();
+                match req.cmd {
+                    Cmd::Quit => {
+                        req.answer(Reply::ok("bye"));
+                        return;
+                    }
+                    Cmd::Info => req.answer(Reply::ok(format!("game={game}
+restarting_in_s={left}
+last_error={why}
+"))),
+                    _ => req.answer(Reply::err(format!("the game is restarting (in {left} s) after: {why}"))),
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// A line on stderr with the date and time.
+fn log(msg: &str) {
+    eprintln!("[{}] {msg}", j2me_host::savestate::local_stamp());
+}
+
+/// Open the jar and start the MIDlet; the VM and the waker of its platform.
+fn start_game(jar_path: &Path, midlet: Option<&str>, mut config: VmConfig, saves: Option<&Path>) -> Result<(Vm, j2me_host::Waker), String> {
+    let jar = j2me_host::open_jar(jar_path)?;
+    let midlet = match midlet {
+        Some(m) => Some(m.to_string()),
+        None => j2me_host::pick_midlet(&jar)?,
+    };
+    config.epoch_ms = j2me_host::epoch_ms();
     let mut vm = Vm::new(Box::new(jar), config);
     let store = match saves {
-        Some(dir) => RmsStore::in_dir(dir),
+        Some(dir) => RmsStore::in_dir(dir.to_path_buf()),
         None => RmsStore::in_memory(),
     };
     let platform = HostPlatform::new(store);
     let waker = platform.waker();
     vm.set_platform(Box::new(platform));
-    if let Err(e) = vm.start_midlet(midlet.as_deref()) {
-        fail(e);
-    }
-    let rx = stdin.then(spawn_stdin_reader);
-    let hub = if ctl { Some(j2me_host::control::Hub::start("server", waker).unwrap_or_else(|e| fail(format!("control: {e}")))) } else { None };
-    let opts = headless::Options { run_ms, out, every_ms: every, realtime, game };
-    match headless::run(&mut vm, &opts, script, rx.as_ref(), hub.as_ref(), &mut |_, _| {}) {
-        Ok(o) if o.exited => eprintln!("[run] MIDlet exited"),
-        Ok(_) => {}
-        Err(e) => fail(e),
-    }
+    vm.start_midlet(midlet.as_deref()).map_err(|e| e.to_string())?;
+    Ok((vm, waker))
 }
 
 /// Commands from stdin, one per line.
