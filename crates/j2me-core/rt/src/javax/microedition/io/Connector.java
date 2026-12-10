@@ -6,7 +6,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
-/** Supports socket:// (through the host's network); other schemes are not available yet. */
+/** Supports socket:// and http:// (through the host's TCP sockets). https:// is not available. */
 public class Connector {
     public static final int READ = 1;
     public static final int WRITE = 2;
@@ -54,6 +54,9 @@ public class Connector {
                 throw new IllegalArgumentException(name);
             }
             return new SocketImpl(rest.substring(0, c), port);
+        }
+        if (scheme.equals("http")) {
+            return new HttpImpl("http" + name.substring(colon));
         }
         throw new ConnectionNotFoundException("unsupported: " + name);
     }

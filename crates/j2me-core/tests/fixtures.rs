@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use j2me_core::{keys, ClassSource, ConsoleStream, Host, Input, Vm, VmConfig, Wake};
+use j2me_core::{keys, ClassSource, ConsoleStream, Host, Input, NetStatus, Platform, Vm, VmConfig, Wake};
 
 struct Dir(PathBuf);
 
@@ -266,4 +266,126 @@ released 35
 pressed 35 states 0
 pressed 42 states 256
 ");
+}
+
+/// A network with one HTTP server, answering like the Python server the expected output was
+/// first checked against.
+#[derive(Default)]
+struct FakeHttp {
+    conns: std::collections::HashMap<i32, (Vec<u8>, std::collections::VecDeque<u8>, NetStatus)>,
+    next: i32,
+}
+
+impl FakeHttp {
+    fn respond(req: &[u8]) -> Option<Vec<u8>> {
+        let text = String::from_utf8_lossy(req).to_string();
+        let head_end = text.find("\r\n\r\n")?;
+        let head = &text[..head_end];
+        let header = |name: &str| {
+            head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+        };
+        let body_len: usize = header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        if req.len() < head_end + 4 + body_len {
+            return None;
+        }
+        let body = &text[head_end + 4..head_end + 4 + body_len];
+        let mut first = head.lines().next()?.split(' ');
+        let (method, path) = (first.next()?, first.next()?);
+        let ok = |code: &str, headers: &str, body: &str| format!("HTTP/1.1 {code}\r\nServer: test\r\n{headers}\r\n{body}").into_bytes();
+        Some(match (method, path) {
+            ("HEAD", _) => ok("200 OK", "Content-Length: 5\r\nContent-Type: text/plain\r\n", ""),
+            ("GET", p) if p.starts_with("/hello") => {
+                let b = format!("hi {p} host={}", header("Host").unwrap_or_default());
+                ok("200 OK", &format!("Content-Type: text/plain\r\nContent-Length: {}\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n", b.len()), &b)
+            }
+            ("GET", "/chunked") => {
+                let x = "x".repeat(300);
+                let chunks: String = ["abc", "defgh", &x].iter().map(|c| format!("{:x}\r\n{c}\r\n", c.len())).collect();
+                ok("200 OK", "Transfer-Encoding: chunked\r\n", &(chunks + "0\r\n\r\n"))
+            }
+            ("POST", _) => {
+                let b = format!("got {body} ua={}", header("User-Agent").unwrap_or_default());
+                ok("201 Created", &format!("Content-Length: {}\r\n", b.len()), &b)
+            }
+            _ => ok("404 Nope", "Content-Length: 0\r\n", ""),
+        })
+    }
+}
+
+impl Platform for FakeHttp {
+    fn rms_load(&mut self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+    fn rms_save(&mut self, _: &str, _: Option<&[u8]>) {}
+    fn rms_list(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    fn net_open(&mut self, _host: &str, port: u16) -> i32 {
+        self.next += 1;
+        let st = if port == 1 { NetStatus::Error } else { NetStatus::Open };
+        self.conns.insert(self.next, (Vec::new(), Default::default(), st));
+        self.next
+    }
+    fn net_status(&mut self, h: i32) -> NetStatus {
+        self.conns.get(&h).map_or(NetStatus::Error, |c| c.2)
+    }
+    fn net_available(&mut self, h: i32) -> usize {
+        self.conns.get(&h).map_or(0, |c| c.1.len())
+    }
+    fn net_read(&mut self, h: i32, buf: &mut [u8]) -> usize {
+        let Some(c) = self.conns.get_mut(&h) else { return 0 };
+        let n = buf.len().min(c.1.len());
+        for (i, b) in c.1.drain(..n).enumerate() {
+            buf[i] = b;
+        }
+        n
+    }
+    fn net_write(&mut self, h: i32, data: &[u8]) -> bool {
+        let Some(c) = self.conns.get_mut(&h) else { return false };
+        c.0.extend_from_slice(data);
+        if c.2 == NetStatus::Open {
+            if let Some(r) = FakeHttp::respond(&c.0) {
+                c.1.extend(r);
+                // "Connection: close": the server hangs up after the response.
+                c.2 = NetStatus::Closed;
+            }
+        }
+        true
+    }
+    fn net_close(&mut self, h: i32) {
+        self.conns.remove(&h);
+    }
+}
+
+#[test]
+fn http_connection_works() {
+    let config = VmConfig { app_properties: vec![("Port".into(), "18765".into())], ..VmConfig::default() };
+    let mut vm = Vm::new(Box::new(Dir(fixtures())), config);
+    vm.set_platform(Box::new(FakeHttp::default()));
+    vm.start_midlet(Some("HttpTest")).expect("start");
+    let mut host = Capture::default();
+    let mut now = 0;
+    for _ in 0..50 {
+        run_until_idle(&mut vm, &mut host, &mut now);
+        if host.out.contains("done") {
+            break;
+        }
+        now += 10;
+    }
+    assert_eq!(host.err, "");
+    assert_eq!(
+        host.out,
+        "host 127.0.0.1 port 18765 file /hello query x=1&y=2 ref frag
+code 200 OK type text/plain len 38 lm 784111777000
+body hi /hello?x=1&y=2 host=127.0.0.1:18765
+chunked 308 abcdefgh key0 Server
+post 201 got payload=42 ua=Test/1.0
+404 404 Nope body ''
+head 200 len 5 body ''
+late setRequestMethod: request already sent
+https: javax.microedition.io.ConnectionNotFoundException
+refused: java.io.IOException
+done
+"
+    );
 }
