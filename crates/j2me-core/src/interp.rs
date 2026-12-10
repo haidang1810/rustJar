@@ -126,6 +126,25 @@ fn monitor_try_exit(lock: &mut u32, tid: u32) -> bool {
     true
 }
 
+/// An int operation; None for a division by zero.
+#[inline(always)]
+fn ibin(op: IOp, a: i32, b: i32) -> Option<i32> {
+    Some(match op {
+        IOp::Add => a.wrapping_add(b),
+        IOp::Sub => a.wrapping_sub(b),
+        IOp::Mul => a.wrapping_mul(b),
+        IOp::Div | IOp::Rem if b == 0 => return None,
+        IOp::Div => a.wrapping_div(b),
+        IOp::Rem => a.wrapping_rem(b),
+        IOp::Shl => a.wrapping_shl(b as u32),
+        IOp::Shr => a.wrapping_shr(b as u32),
+        IOp::Ushr => ((a as u32).wrapping_shr(b as u32)) as i32,
+        IOp::And => a & b,
+        IOp::Or => a | b,
+        IOp::Xor => a ^ b,
+    })
+}
+
 fn cond(c: Cond, v: i32) -> bool {
     match c {
         Cond::Eq => v == 0,
@@ -488,6 +507,16 @@ impl Vm {
                 continue;
             }
             *budget -= 1;
+            if let Some(p) = self.prof.as_mut() {
+                p.slow += 1;
+                if let Some(f) = t.frames.last() {
+                    if let Some(i) = f.code.insns.get(f.pc as usize) {
+                        let s = format!("{:?}", i.get());
+                        let op = s.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string();
+                        *p.slow_ops.entry(op).or_default() += 1;
+                    }
+                }
+            }
             match self.step(t) {
                 Ok(()) => {}
                 Err(Flow::Throw(ex)) => {
@@ -659,13 +688,24 @@ impl Vm {
     #[cold]
     fn sample(&mut self, t: &Thread) {
         let Some(f) = t.frames.last() else { return };
-        let op = f.code.insns.get(f.pc as usize).map(|i| {
-            let s = format!("{:?}", i.get());
+        let name = |i: Insn| {
+            let s = format!("{i:?}");
             s.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string()
+        };
+        let pc = f.pc as usize;
+        let op = f.code.insns.get(pc).map(|i| i.get());
+        // The instruction after it in the code (fused ones cover two).
+        let next = op.and_then(|i| {
+            let len = if matches!(i, Insn::Load2(..) | Insn::LoadField(..) | Insn::LoadFieldQ(..) | Insn::IBinK(..) | Insn::IfICmpK(..)) { 2 } else { 1 };
+            f.code.insns.get(pc + len).map(|i| i.get())
         });
         if let Some(p) = self.prof.as_mut() {
             *p.methods.entry(f.method).or_default() += 1;
             if let Some(op) = op {
+                let op = name(op);
+                if let Some(next) = next {
+                    *p.pairs.entry(format!("{op}+{}", name(next))).or_default() += 1;
+                }
                 *p.ops.entry(op).or_default() += 1;
             }
         }
@@ -797,6 +837,24 @@ impl Vm {
         let insns: &[Cell<Insn>] = &code.insns;
         let mut pc = start_pc;
         let v = &mut t.values;
+        // Room for the operand stack, so that pushes below never grow the Vec (they check and
+        // stop instead: the general path grows it).
+        v.reserve(code.max_stack as usize + 2);
+        // Push without growing; stops (before changing anything) when there is no room.
+        macro_rules! push {
+            ($x:expr) => {{
+                let x = $x;
+                if v.len() == v.capacity() {
+                    break;
+                }
+                // SAFETY: len < capacity, checked above.
+                unsafe {
+                    let l = v.len();
+                    v.as_mut_ptr().add(l).write(x);
+                    v.set_len(l + 1);
+                }
+            }};
+        }
         loop {
             if *budget & 0x3FF == 0 {
                 break;
@@ -810,7 +868,7 @@ impl Vm {
                         break;
                     }
                     let x = v[idx];
-                    v.push(x);
+                    push!(x);
                     pc += 1;
                 }
                 Insn::Load2(a, b) => {
@@ -818,14 +876,35 @@ impl Vm {
                     if ia >= sp_base || ib >= sp_base {
                         break;
                     }
+                    if v.capacity() - len < 2 {
+                        break;
+                    }
                     let (xa, xb) = (v[ia], v[ib]);
-                    v.push(xa);
-                    v.push(xb);
+                    push!(xa);
+                    push!(xb);
                     pc += 2;
                 }
                 Insn::Iconst(c) => {
-                    v.push(Value::Int(c));
+                    push!(Value::Int(c));
                     pc += 1;
+                }
+                Insn::IBinK(op, b) => {
+                    if len <= sp_base {
+                        break;
+                    }
+                    let Value::Int(a) = v[len - 1] else { break };
+                    let Some(r) = ibin(op, a, b) else { break };
+                    v[len - 1] = Value::Int(r);
+                    pc += 2;
+                }
+                Insn::IfICmpK(c, b, target) => {
+                    if len <= sp_base {
+                        break;
+                    }
+                    let Value::Int(a) = v[len - 1] else { break };
+                    let b = b as i32;
+                    v.truncate(len - 1);
+                    pc = if cond(c, (a > b) as i32 - (a < b) as i32) { target as usize } else { pc + 2 };
                 }
                 Insn::Store(i) => {
                     let idx = base + i as usize;
@@ -866,7 +945,7 @@ impl Vm {
                         IOp::Xor => a ^ b,
                     };
                     v.truncate(len - 2);
-                    v.push(Value::Int(r));
+                    push!(Value::Int(r));
                     pc += 1;
                 }
                 Insn::If(c, target) => {
@@ -899,7 +978,7 @@ impl Vm {
                         break;
                     }
                     let x = v[len - 1];
-                    v.push(x);
+                    push!(x);
                     pc += 1;
                 }
                 Insn::Pop => {
@@ -947,7 +1026,7 @@ impl Vm {
                     };
                     let Some(x) = x else { break };
                     v.truncate(len - 2);
-                    v.push(x);
+                    push!(x);
                     pc += 1;
                 }
                 Insn::GetFieldQ(slot, kind) | Insn::LoadFieldQ(_, slot, kind) => {
@@ -975,7 +1054,7 @@ impl Vm {
                     if matches!(insn, Insn::GetFieldQ(..)) {
                         v.truncate(len - 1);
                     }
-                    v.push(x);
+                    push!(x);
                     pc = next;
                 }
                 Insn::ArrStore(ty) => {
@@ -1027,7 +1106,7 @@ impl Vm {
                 Insn::GetStaticQ(class, slot) | Insn::PutStaticQ(class, slot) => {
                     if matches!(insn, Insn::GetStaticQ(..)) {
                         let Some(&x) = self.class(class).statics.get(slot as usize) else { break };
-                        v.push(x);
+                        push!(x);
                     } else {
                         if len <= sp_base {
                             break;
@@ -1081,14 +1160,17 @@ impl Vm {
                     if len < sp_base + 2 {
                         break;
                     }
+                    if v.len() == v.capacity() {
+                        break;
+                    }
                     let (a, b) = (v[len - 2], v[len - 1]);
                     v[len - 2] = b;
                     v[len - 1] = a;
-                    v.push(b);
+                    push!(b);
                     pc += 1;
                 }
                 Insn::AconstNull => {
-                    v.push(Value::NULL);
+                    push!(Value::NULL);
                     pc += 1;
                 }
                 Insn::IfACmp(eq, target) => {
@@ -1125,7 +1207,7 @@ impl Vm {
                             c as i32
                         }
                     };
-                    v.push(Value::Int(x));
+                    push!(Value::Int(x));
                     pc += 1;
                 }
                 Insn::InvokeVirtualQ(..) | Insn::InvokeQ(_) if plain_calls => {
@@ -1226,7 +1308,7 @@ impl Vm {
                     }
                     v.truncate(base);
                     if let Some(x) = rv {
-                        v.push(x);
+                        push!(x);
                     }
                     t.frames.pop();
                     *budget -= 1;
@@ -1952,6 +2034,24 @@ impl Vm {
                 self.invoke(t, m)?;
             }
             Insn::InvokeIntrinsic(k) => self.intrinsic(t, k)?,
+            Insn::IBinK(op, b) => {
+                // Point past the IBin first: an exception must be raised "at" it.
+                t.frames[fi].pc += 1;
+                let a = t.pop_i()?;
+                match ibin(op, a, b) {
+                    Some(r) => t.push(Value::Int(r)),
+                    None => return Err(self.throw("java/lang/ArithmeticException", Some("/ by zero"))),
+                }
+            }
+            Insn::IfICmpK(c, b, target) => {
+                let a = t.pop_i()?;
+                let b = b as i32;
+                if cond(c, (a > b) as i32 - (a < b) as i32) {
+                    jump!(target);
+                } else {
+                    t.frames[fi].pc += 1;
+                }
+            }
             Insn::MonitorEnter => {
                 let o = null_check!(t.pop_r()?);
                 self.monitor_enter(t, o)?;

@@ -92,6 +92,10 @@ pub enum Insn {
     Load2(u16, u16),
     /// `Load(a); GetField(idx)`
     LoadField(u16, u16),
+    /// `Iconst(k); IBin(op)`
+    IBinK(IOp, i32),
+    /// `Iconst(k); IfICmp(cond, target)` with a small k
+    IfICmpK(Cond, i16, u32),
     // Quickened forms: the interpreter writes them over the instruction above once it has
     // been resolved, so later runs skip the constant pool. Same length and position.
     /// GetField: slot, kind
@@ -444,6 +448,10 @@ fn fuse(insns: &mut [Insn]) {
         insns[i] = match (insns[i], insns[i + 1]) {
             (Insn::Load(a), Insn::Load(b)) => Insn::Load2(a, b),
             (Insn::Load(a), Insn::GetField(f)) => Insn::LoadField(a, f),
+            (Insn::Iconst(k), Insn::IBin(op)) => Insn::IBinK(op, k),
+            (Insn::Iconst(k), Insn::IfICmp(c, target)) if i16::try_from(k).is_ok() => {
+                Insn::IfICmpK(c, k as i16, target)
+            }
             (x, _) => x,
         };
     }

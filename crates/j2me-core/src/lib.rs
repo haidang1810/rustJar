@@ -270,6 +270,11 @@ pub(crate) struct Profile {
     /// Samples (one per 1024 instructions) by running method and by instruction.
     pub methods: HashMap<class::MethodId, u64>,
     pub ops: HashMap<String, u64>,
+    /// Instruction and the next one in the code (candidates for fusing).
+    pub pairs: HashMap<String, u64>,
+    /// Instructions run by the general path (`step`), by instruction.
+    pub slow: u64,
+    pub slow_ops: HashMap<String, u64>,
 }
 
 impl Vm {
@@ -603,6 +608,18 @@ impl Vm {
         out.push_str("instruction mix: ");
         for (op, &n) in ops.iter().take(25) {
             out.push_str(&format!("{op} {:.1}%, ", n as f64 * 100.0 / total as f64));
+        }
+        let mut pairs: Vec<_> = p.pairs.iter().collect();
+        pairs.sort_by_key(|(_, &n)| std::cmp::Reverse(n));
+        out.push_str("\ninstruction pairs: ");
+        for (op, &n) in pairs.iter().take(30) {
+            out.push_str(&format!("{op} {:.1}%, ", n as f64 * 100.0 / total as f64));
+        }
+        let mut slow: Vec<_> = p.slow_ops.iter().collect();
+        slow.sort_by_key(|(_, &n)| std::cmp::Reverse(n));
+        out.push_str(&format!("\ngeneral path: {} instructions; ", p.slow));
+        for (op, &n) in slow.iter().take(20) {
+            out.push_str(&format!("{op} {n}, "));
         }
         out.push_str("\nnatives:\n");
         for (m, &(n, ns)) in rows.iter().take(15) {
