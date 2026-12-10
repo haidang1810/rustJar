@@ -436,6 +436,66 @@ impl Vm {
     }
 
     /// GC time and the most expensive native methods (empty unless `VmConfig::profile`).
+    /// Images by storage: palette, ARGB (and how many of those use at most 256 colors).
+    fn image_report(&self) -> String {
+        use crate::heap::ObjKind;
+        let Some(&img) = self.class_by_name.get("javax/microedition/lcdui/Image") else { return String::new() };
+        let (Some(px), Some(mutable)) = (self.instance_field_slot(img, "px"), self.instance_field_slot(img, "mutable")) else {
+            return String::new();
+        };
+        // [count, bytes] for: palette, ARGB mutable, ARGB immutable, ARGB immutable <= 256 colors
+        let mut k = [[0usize; 2]; 4];
+        let mut big: Vec<(usize, usize, bool)> = Vec::new();
+        for (i, slot) in self.heap.slots().iter().enumerate() {
+            let Some(o) = slot else { continue };
+            if o.class != img {
+                continue;
+            }
+            let id = value::ObjId::from_index(i);
+            let Value::Ref(Some(p)) = self.get_field(id, px) else { continue };
+            let is_mut = self.get_field(id, mutable) != Value::Int(0);
+            match &self.heap.get(p).kind {
+                ObjKind::ArrB(b) => {
+                    k[0][0] += 1;
+                    k[0][1] += b.len();
+                }
+                ObjKind::ArrS(b) => {
+                    k[0][0] += 1;
+                    k[0][1] += b.len() * 2;
+                }
+                ObjKind::ArrI(a) if is_mut => {
+                    k[1][0] += 1;
+                    k[1][1] += a.len() * 4;
+                }
+                ObjKind::ArrI(a) => {
+                    k[2][0] += 1;
+                    k[2][1] += a.len() * 4;
+                    let mut colors = FxSet::default();
+                    for &c in a.iter() {
+                        colors.insert(c);
+                        if colors.len() > 256 {
+                            break;
+                        }
+                    }
+                    let few = colors.len() <= 256;
+                    if few {
+                        k[3][0] += 1;
+                        k[3][1] += a.len() * 4;
+                    }
+                    big.push((a.len() * 4, colors.len(), few));
+                }
+                _ => {}
+            }
+        }
+        big.sort_by_key(|b| std::cmp::Reverse(b.0));
+        let top: Vec<String> = big.iter().take(8).map(|(b, c, _)| format!("{}KB/{}{}", b / 1024, c.min(&257), if *c > 256 { "+" } else { "" })).collect();
+        format!(
+            "images: palette (1 or 2 bytes/pixel) {} ({} KB), ARGB mutable {} ({} KB), ARGB immutable {} ({} KB) of which <=256 colors {} ({} KB); biggest ARGB (size/colors): {}
+",
+            k[0][0], k[0][1] / 1024, k[1][0], k[1][1] / 1024, k[2][0], k[2][1] / 1024, k[3][0], k[3][1] / 1024, top.join(" ")
+        )
+    }
+
     pub fn profile_report(&self) -> String {
         let Some(p) = &self.prof else { return String::new() };
         let mut rows: Vec<_> = p.natives.iter().collect();
@@ -448,6 +508,7 @@ impl Vm {
             self.heap.bytes / 1024,
             self.heap.capacity()
         );
+        out.push_str(&self.image_report());
         for t in &self.threads {
             out.push_str(&format!("thread {} {:?}\n", t.id, t.state));
             for f in t.frames.iter().rev().take(12) {

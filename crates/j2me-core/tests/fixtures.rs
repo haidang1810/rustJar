@@ -478,3 +478,20 @@ canvas pressed 5,6
 canvas released 5,6
 ");
 }
+
+#[test]
+fn compact_images_keep_every_pixel() {
+    let mut vm = Vm::new(Box::new(Dir(fixtures())), VmConfig::default());
+    vm.start_midlet(Some("ImageCompact")).expect("start");
+    let mut host = Capture::default();
+    let mut now = 0;
+    run_until_idle(&mut vm, &mut host, &mut now);
+    assert_eq!(host.err, "");
+    assert_eq!(
+        host.out,
+        "100 colors getRGB true draw true region true
+1000 colors getRGB true draw true region true
+70000 colors getRGB true draw true region true
+"
+    );
+}

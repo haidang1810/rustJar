@@ -6,8 +6,10 @@ import java.io.InputStream;
 public class Image {
     final int w, h;
     /**
-     * Pixels, row by row: an int[] of ARGB, or for palette images a byte[] of indexes into
-     * `pal` (256 ARGB entries). Mutable images are always opaque int[].
+     * Pixels, row by row: an int[] of ARGB; or for palette images a byte[] of indexes into
+     * `pal` (256 ARGB entries), or a short[] of indexes into `pal` (up to 65536 entries).
+     * Immutable images get the smallest form that keeps every pixel (see compact0). Mutable
+     * images are always int[].
      */
     final Object px;
     final int[] pal;
@@ -22,6 +24,14 @@ public class Image {
     }
 
     Image(int w, int h, byte[] index, int[] pal) {
+        this.w = w;
+        this.h = h;
+        this.px = index;
+        this.pal = pal;
+        this.mutable = false;
+    }
+
+    Image(int w, int h, short[] index, int[] pal) {
         this.w = w;
         this.h = h;
         this.px = index;
@@ -52,7 +62,7 @@ public class Image {
         }
         int[] p = new int[source.w * source.h];
         System.arraycopy(source.argb(), 0, p, 0, p.length);
-        return new Image(source.w, source.h, p, false);
+        return compact0(source.w, source.h, p);
     }
 
     public static Image createImage(String name) throws IOException {
@@ -97,7 +107,7 @@ public class Image {
         int[] p = new int[dw * dh];
         Graphics.blit0(p, dw, 0, 0, dw, dh, image.px, image.pal, image.w, image.h, x, y, width, height, transform, 0, 0,
                 1);
-        return new Image(dw, dh, p, false);
+        return compact0(dw, dh, p);
     }
 
     public static Image createImage(InputStream stream) throws IOException {
@@ -135,7 +145,7 @@ public class Image {
                 p[i] |= 0xFF000000;
             }
         }
-        return new Image(width, height, p, false);
+        return compact0(width, height, p);
     }
 
     public Graphics getGraphics() {
@@ -170,6 +180,17 @@ public class Image {
             }
             return;
         }
+        if (px instanceof short[]) {
+            short[] ix = (short[]) px;
+            for (int r = 0; r < height; r++) {
+                int s = (y + r) * w + x;
+                int d = offset + r * scanlength;
+                for (int c = 0; c < width; c++) {
+                    rgbData[d + c] = pal[ix[s + c] & 0xFFFF];
+                }
+            }
+            return;
+        }
         byte[] ix = (byte[]) px;
         for (int r = 0; r < height; r++) {
             int s = (y + r) * w + x;
@@ -184,6 +205,10 @@ public class Image {
     static Image make(int w, int h, int[] px) {
         return new Image(w, h, px, false);
     }
+
+    /** An immutable image of these ARGB pixels, stored as compactly as possible without
+     * changing any pixel: 1 byte per pixel up to 256 colors, 2 bytes up to 65536, else ARGB. */
+    static native Image compact0(int w, int h, int[] argb);
 
     static native Image load0(String name);
 

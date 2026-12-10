@@ -38,6 +38,7 @@ pub(crate) static NATIVES: &[(&str, &str, &str, NativeFn)] = &[
     (F, "ascent0", "(I)I", font_ascent),
     (I, "load0", "(Ljava/lang/String;)Ljavax/microedition/lcdui/Image;", image_load),
     (I, "decode0", "([BII)Ljavax/microedition/lcdui/Image;", image_decode),
+    (I, "compact0", "(II[I)Ljavax/microedition/lcdui/Image;", image_compact),
     (M, "prop0", "(Ljava/lang/String;)Ljava/lang/String;", midlet_prop),
     (M, "exit0", "()V", midlet_exit),
     (M, "request0", "(Ljava/lang/String;)Z", midlet_request),
@@ -388,6 +389,8 @@ fn transform_steps(tr: i32, w: i32, h: i32) -> ((i32, i32), (i32, i32), (i32, i3
 enum Src<'a> {
     Argb(&'a [i32]),
     Indexed(&'a [i8], &'a [i32]),
+    /// Up to 65536 colors; indexes are below the palette's length (see compact).
+    Indexed16(&'a [i16], &'a [i32]),
 }
 
 impl Src<'_> {
@@ -395,6 +398,7 @@ impl Src<'_> {
         match self {
             Src::Argb(p) => p.len(),
             Src::Indexed(p, _) => p.len(),
+            Src::Indexed16(p, _) => p.len(),
         }
     }
 }
@@ -438,7 +442,11 @@ fn g_blit(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
                     };
                     Src::Indexed(ix, pal)
                 }
-                _ => return bad("blit source is not int[] or byte[]"),
+                ObjKind::ArrS(ix) => match pal_obj.map(|p| &vm.heap.get(p).kind) {
+                    Some(ObjKind::ArrI(pal)) => Src::Indexed16(ix, pal),
+                    _ => return bad("indexed image without a palette"),
+                },
+                _ => return bad("blit source is not int[], byte[] or short[]"),
             }
         };
         if w <= 0 || h <= 0 || sx < 0 || sy < 0 || sx + w > sw || sy + h > sh || (sw as i64 * sh as i64) > src.len() as i64
@@ -483,6 +491,18 @@ fn g_blit(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
                 (Src::Indexed(ix, pal), false) => {
                     for d in dst.iter_mut() {
                         put_blend(d, pal[ix[si as usize] as u8 as usize]);
+                        si += step_i;
+                    }
+                }
+                (Src::Indexed16(ix, pal), true) => {
+                    for d in dst.iter_mut() {
+                        *d = pal.get(ix[si as usize] as u16 as usize).copied().unwrap_or(0);
+                        si += step_i;
+                    }
+                }
+                (Src::Indexed16(ix, pal), false) => {
+                    for d in dst.iter_mut() {
+                        put_blend(d, pal.get(ix[si as usize] as u16 as usize).copied().unwrap_or(0));
                         si += step_i;
                     }
                 }
@@ -597,10 +617,7 @@ fn make_image(vm: &mut Vm, t: &mut Thread, data: &[u8]) -> R {
     let (w, h) = (Value::Int(img.width as i32), Value::Int(img.height as i32));
     let int_arr = vm.load_class("[I").map_err(Flow::Error)?;
     let o = match img.pixels {
-        crate::png::Pixels::Argb(argb) => {
-            let px = vm.heap.alloc(int_arr, ObjKind::ArrI(argb.into()));
-            vm.new_object(t, I, "(II[IZ)V", &[w, h, Value::Ref(Some(px)), Value::Int(0)])?
-        }
+        crate::png::Pixels::Argb(argb) => return new_compact_image(vm, t, img.width as i32, img.height as i32, argb),
         crate::png::Pixels::Indexed { palette, index } => {
             let byte_arr = vm.load_class("[B").map_err(Flow::Error)?;
             let ix: Box<[i8]> = index.into_iter().map(|b| b as i8).collect();
@@ -610,6 +627,73 @@ fn make_image(vm: &mut Vm, t: &mut Thread, data: &[u8]) -> R {
         }
     };
     Ok(Some(Value::Ref(Some(o))))
+}
+
+/// Palette form of ARGB pixels if there are at most 65536 colors: (indexes, palette). Indexes
+/// are u8 values when the palette has at most 256 entries (it is then padded to 256).
+fn compact(argb: &[i32]) -> Option<(Result<Vec<i8>, Vec<i16>>, Vec<i32>)> {
+    let mut map: crate::FxMap<i32, u16> = crate::FxMap::default();
+    let mut pal: Vec<i32> = Vec::new();
+    let mut idx: Vec<u16> = Vec::with_capacity(argb.len());
+    let (mut last, mut last_i) = (None, 0u16);
+    for &c in argb {
+        if last != Some(c) {
+            last_i = match map.get(&c) {
+                Some(&i) => i,
+                None => {
+                    if pal.len() == 65536 {
+                        return None;
+                    }
+                    let i = pal.len() as u16;
+                    map.insert(c, i);
+                    pal.push(c);
+                    i
+                }
+            };
+            last = Some(c);
+        }
+        idx.push(last_i);
+    }
+    if pal.len() <= 256 {
+        pal.resize(256, 0);
+        return Some((Ok(idx.into_iter().map(|i| i as u8 as i8).collect()), pal));
+    }
+    Some((Err(idx.into_iter().map(|i| i as i16).collect()), pal))
+}
+
+/// An immutable Image object for ARGB pixels, in the most compact exact form.
+fn new_compact_image(vm: &mut Vm, t: &mut Thread, w: i32, h: i32, argb: Vec<i32>) -> R {
+    let int_arr = vm.load_class("[I").map_err(Flow::Error)?;
+    let (wv, hv) = (Value::Int(w), Value::Int(h));
+    let o = match compact(&argb) {
+        Some((Ok(ix), pal)) => {
+            let byte_arr = vm.load_class("[B").map_err(Flow::Error)?;
+            let ix = vm.heap.alloc(byte_arr, ObjKind::ArrB(ix.into()));
+            let pal = vm.heap.alloc(int_arr, ObjKind::ArrI(pal.into()));
+            vm.new_object(t, I, "(II[B[I)V", &[wv, hv, Value::Ref(Some(ix)), Value::Ref(Some(pal))])?
+        }
+        Some((Err(ix), pal)) => {
+            let short_arr = vm.load_class("[S").map_err(Flow::Error)?;
+            let ix = vm.heap.alloc(short_arr, ObjKind::ArrS(ix.into()));
+            let pal = vm.heap.alloc(int_arr, ObjKind::ArrI(pal.into()));
+            vm.new_object(t, I, "(II[S[I)V", &[wv, hv, Value::Ref(Some(ix)), Value::Ref(Some(pal))])?
+        }
+        None => {
+            let px = vm.heap.alloc(int_arr, ObjKind::ArrI(argb.into()));
+            vm.new_object(t, I, "(II[IZ)V", &[wv, hv, Value::Ref(Some(px)), Value::Int(0)])?
+        }
+    };
+    Ok(Some(Value::Ref(Some(o))))
+}
+
+fn image_compact(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
+    let (w, h) = (int(a[0])?, int(a[1])?);
+    let o = obj(vm, a[2])?;
+    let argb: Vec<i32> = match &vm.heap.get(o).kind {
+        ObjKind::ArrI(p) => p.to_vec(),
+        _ => return bad("compact0 needs int[]"),
+    };
+    new_compact_image(vm, t, w, h, argb)
 }
 
 fn image_load(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
