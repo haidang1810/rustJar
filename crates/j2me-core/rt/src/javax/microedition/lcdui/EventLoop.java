@@ -82,6 +82,23 @@ public final class EventLoop {
         }
     }
 
+    /** The displayable that got the pointer press, and those that got each held key: releases,
+     * drags and repeats only go to them. Otherwise a soft key or an OK button that closes a text
+     * box on press would hand its release to the game screen underneath, which most games treat
+     * as a tap there. */
+    private static Displayable pointerTarget;
+    private static final int[] heldCodes = new int[8];
+    private static final Displayable[] heldTargets = new Displayable[8];
+
+    private static int heldIndex(int code) {
+        for (int i = 0; i < heldCodes.length; i++) {
+            if (heldTargets[i] != null && heldCodes[i] == code) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private static void dispatch(int type, int a, int b) {
         Displayable d = Display.current;
         if (type == SHOW) {
@@ -109,16 +126,48 @@ public final class EventLoop {
             return;
         }
         switch (type) {
-            case KEY_PRESSED:
-            case KEY_RELEASED:
-            case KEY_REPEATED:
+            case KEY_PRESSED: {
+                int i = heldIndex(a);
+                for (int j = 0; i < 0 && j < heldTargets.length; j++) {
+                    if (heldTargets[j] == null) {
+                        i = j;
+                    }
+                }
+                if (i < 0) {
+                    i = 0; // more than 8 keys held: forget the oldest slot
+                }
+                heldCodes[i] = a;
+                heldTargets[i] = d;
                 d.key0(type, a);
                 break;
+            }
+            case KEY_RELEASED:
+            case KEY_REPEATED: {
+                int i = heldIndex(a);
+                Displayable target = i >= 0 ? heldTargets[i] : d;
+                if (type == KEY_RELEASED && i >= 0) {
+                    heldTargets[i] = null;
+                }
+                if (target == d) {
+                    d.key0(type, a);
+                }
+                break;
+            }
             case POINTER_PRESSED:
-            case POINTER_RELEASED:
-            case POINTER_DRAGGED:
+                pointerTarget = d;
                 d.pointer0(type, a, b);
                 break;
+            case POINTER_RELEASED:
+            case POINTER_DRAGGED: {
+                Displayable target = pointerTarget;
+                if (type == POINTER_RELEASED) {
+                    pointerTarget = null;
+                }
+                if (target == d) {
+                    d.pointer0(type, a, b);
+                }
+                break;
+            }
             case CHAR:
                 d.char0((char) a);
                 break;

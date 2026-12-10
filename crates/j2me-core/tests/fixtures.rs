@@ -448,3 +448,33 @@ done
 "
     );
 }
+
+#[test]
+fn releases_go_to_the_screen_that_got_the_press() {
+    let config = VmConfig { screen_width: 100, screen_height: 100, ..VmConfig::default() };
+    let mut vm = Vm::new(Box::new(Dir(fixtures())), config);
+    vm.start_midlet(Some("SoftKeyTest")).expect("start");
+    let mut host = Capture::default();
+    let mut now = 0;
+    run_until_idle(&mut vm, &mut host, &mut now);
+    // Tap OK on the text box's soft-key bar (bottom left): back to the canvas, which must not
+    // see the release of that tap.
+    vm.input(Input::PointerPressed(10, 95));
+    run_until_idle(&mut vm, &mut host, &mut now);
+    vm.input(Input::PointerReleased(10, 95));
+    run_until_idle(&mut vm, &mut host, &mut now);
+    // Same with the left soft key.
+    vm.input(Input::KeyPressed(keys::SOFT_LEFT));
+    run_until_idle(&mut vm, &mut host, &mut now);
+    vm.input(Input::KeyReleased(keys::SOFT_LEFT));
+    // A tap that starts on the canvas reaches it whole.
+    vm.input(Input::PointerPressed(5, 6));
+    vm.input(Input::PointerReleased(5, 6));
+    assert_eq!(run_until_idle(&mut vm, &mut host, &mut now), Wake::OnInput, "{}", host.err);
+    assert_eq!(host.out, "command OK
+canvas key pressed -6
+canvas key released -6
+canvas pressed 5,6
+canvas released 5,6
+");
+}

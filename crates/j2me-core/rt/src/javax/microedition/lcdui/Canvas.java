@@ -201,6 +201,9 @@ public abstract class Canvas extends Displayable {
     }
 
     void hideNotify0() {
+        // Releases of keys held now will not reach this canvas: do not leave them "held".
+        keyStates = 0;
+        keyLatch = 0;
         hideNotify();
     }
 
