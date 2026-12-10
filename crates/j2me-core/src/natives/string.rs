@@ -614,7 +614,7 @@ fn sb_append_o(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
     let r = a[1].as_ref()?;
     let u = match r {
         Some(o) => match &vm.heap.get(o).kind {
-            ObjKind::StrBuf(b) => b.clone(),
+            ObjKind::StrBuf(b) => b.to_vec(),
             _ => vm.obj_to_units(t, r)?,
         },
         None => vm.obj_to_units(t, r)?,
@@ -886,7 +886,7 @@ fn split_impl(vm: &mut Vm, a: &[Value], limit: i32) -> R {
     let parts = split_units(&s, &parse_split_regex(&re), limit);
     let c = vm.load_class("[Ljava/lang/String;").map_err(crate::value::Flow::Error)?;
     let refs: Box<[crate::value::Ref]> = parts.iter().map(|p| Some(vm.new_string_units(p))).collect();
-    Ok(Some(Value::Ref(Some(vm.heap.alloc(c, ObjKind::ArrRef(refs))))))
+    Ok(Some(Value::Ref(Some(vm.heap.alloc(c, ObjKind::ArrRef(refs.into()))))))
 }
 
 fn s_split(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {

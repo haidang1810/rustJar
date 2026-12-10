@@ -17,6 +17,7 @@ mod natives;
 mod platform;
 mod png;
 mod sched;
+mod thin;
 mod value;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -122,8 +123,11 @@ pub struct VmConfig {
     pub slice_insns: u64,
     /// Instructions a thread may run before the scheduler switches to the next one.
     pub quantum_insns: u64,
-    /// The GC runs when the heap grows past max(this, 1.5 x live bytes after the last GC).
+    /// The GC runs when the heap grows past at least this many bytes (see `gc_growth_div`).
     pub gc_min_bytes: usize,
+    /// After a collection, collect again once the heap grows by live/`gc_growth_div` (and at
+    /// least to `gc_min_bytes`). Smaller headroom means less garbage held between collections.
+    pub gc_growth_div: usize,
     /// Heap size reported by `Runtime.totalMemory()`.
     pub reported_heap_bytes: usize,
     /// Wall-clock time (ms since 1970) at virtual time 0; `System.currentTimeMillis()` adds to it.
@@ -155,7 +159,8 @@ impl Default for VmConfig {
         VmConfig {
             slice_insns: 1_000_000,
             quantum_insns: 1_000_000,
-            gc_min_bytes: 3 << 20,
+            gc_min_bytes: 1 << 20,
+            gc_growth_div: 8,
             reported_heap_bytes: 32 << 20,
             epoch_ms: 0,
             max_frames: 2048,
@@ -304,7 +309,7 @@ impl Vm {
             .find_method(sel)
             .ok_or_else(|| VmError::Link(format!("{class_name} has no main(String[])")))?;
         let arr_class = self.load_class("[Ljava/lang/String;")?;
-        let args = self.heap.alloc(arr_class, heap::ObjKind::ArrRef(Box::new([])));
+        let args = self.heap.alloc(arr_class, heap::ObjKind::ArrRef(Default::default()));
         let mut t = self.new_thread(None);
         t.values.push(Value::Ref(Some(args)));
         let m = class::MethodId { class: c, index: idx };

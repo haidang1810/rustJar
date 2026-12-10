@@ -195,7 +195,7 @@ impl Vm {
     pub(crate) fn new_byte_array(&mut self, data: &[u8]) -> JResult<ObjId> {
         let c = self.load_class("[B").map_err(Flow::Error)?;
         let v: Box<[i8]> = data.iter().map(|&b| b as i8).collect();
-        Ok(self.heap.alloc(c, ObjKind::ArrB(v)))
+        Ok(self.heap.alloc(c, ObjKind::ArrB(v.into())))
     }
 
     /// `new <class>(args)` from native code.

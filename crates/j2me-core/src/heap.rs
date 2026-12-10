@@ -1,13 +1,14 @@
 //! Object heap: an arena indexed by `ObjId`, collected by a mark-sweep GC (see gc.rs).
 
 use crate::class::ClassId;
+use crate::thin::Thin;
 use crate::value::{ObjId, Ref, Value};
 
 /// Java string contents: Latin-1 (1 byte/char) when possible, UTF-16 otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JStr {
-    Latin1(Box<[u8]>),
-    Utf16(Box<[u16]>),
+    Latin1(Thin<u8>),
+    Utf16(Thin<u16>),
 }
 
 impl JStr {
@@ -15,7 +16,7 @@ impl JStr {
         if units.iter().all(|&u| u <= 0xFF) {
             JStr::Latin1(units.iter().map(|&u| u as u8).collect())
         } else {
-            JStr::Utf16(units.into())
+            JStr::Utf16(Thin::from_slice(units))
         }
     }
     pub fn from_str(s: &str) -> JStr {
@@ -130,20 +131,22 @@ pub fn write_field(f: &mut [u32], slot: usize, v: Value) -> bool {
 pub enum ObjKind {
     /// Ordinary instance: field words (superclass fields first), typed by the class's
     /// `slot_kinds`.
-    Fields(Box<[u32]>),
+    Fields(Thin<u32>),
     Str(JStr),
-    StrBuf(Vec<u16>),
+    /// Boxed: a Vec is 24 bytes and would make every object bigger.
+    #[allow(clippy::box_collection)]
+    StrBuf(Box<Vec<u16>>),
     /// java.lang.Class object for a loaded class.
     ClassObj(ClassId),
-    ArrI(Box<[i32]>),
-    ArrJ(Box<[i64]>),
-    ArrF(Box<[f32]>),
-    ArrD(Box<[f64]>),
+    ArrI(Thin<i32>),
+    ArrJ(Thin<i64>),
+    ArrF(Thin<f32>),
+    ArrD(Thin<f64>),
     /// byte[] and boolean[]
-    ArrB(Box<[i8]>),
-    ArrC(Box<[u16]>),
-    ArrS(Box<[i16]>),
-    ArrRef(Box<[Ref]>),
+    ArrB(Thin<i8>),
+    ArrC(Thin<u16>),
+    ArrS(Thin<i16>),
+    ArrRef(Thin<Ref>),
 }
 
 #[derive(Debug)]
@@ -188,6 +191,10 @@ impl Heap {
             self.objs[i as usize] = obj;
             ObjId::from_index(i as usize)
         } else {
+            if self.objs.len() == self.objs.capacity() {
+                // Grow by a quarter instead of doubling: the table is one of the biggest blocks.
+                self.objs.reserve_exact((self.objs.len() / 4).max(1024));
+            }
             self.objs.push(obj);
             ObjId::from_index(self.objs.len() - 1)
         }
@@ -290,5 +297,14 @@ impl Heap {
         self.free.shrink_to_fit();
         self.bytes = bytes;
         freed
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn object_slot_is_24_bytes() {
+        assert_eq!(std::mem::size_of::<super::ObjKind>(), 16);
+        assert_eq!(std::mem::size_of::<Option<super::Obj>>(), 24);
     }
 }

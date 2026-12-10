@@ -220,6 +220,8 @@ fn run_midlet(args: &[String]) {
         epoch_ms: epoch_ms(),
         profile: std::env::var_os("J2ME_PROFILE").is_some(),
         trace_exceptions: std::env::var_os("J2ME_TRACE").is_some(),
+        gc_min_bytes: std::env::var("J2ME_GC_MIN_KB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(1 << 20, |k| k << 10),
+        gc_growth_div: std::env::var("J2ME_GC_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
         code_evict_secs: if std::env::var_os("J2ME_NO_EVICT").is_some() { None } else { Some(30) },
         watch_fields: std::env::var("J2ME_WATCH")
             .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())

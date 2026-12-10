@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::class::{ArrayElem, ClassId, InitState, MethodBody, MethodId, Resolved};
 use crate::classfile::{Constant, ACC_ABSTRACT, ACC_INTERFACE, ACC_STATIC, ACC_SYNCHRONIZED};
 use crate::decode::{ArrTy, Code, Cond, Conv, FOp, IOp, Insn, Switch};
+use crate::thin::Thin;
 use crate::heap::{JStr, ObjKind};
 use crate::sched::TState;
 use crate::value::{bad, Flow, JResult, ObjId, Ref, Value, VmError};
@@ -138,9 +139,9 @@ impl Vm {
     pub(crate) fn alloc_instance(&mut self, c: ClassId) -> ObjId {
         let cl = self.class(c);
         let kind = match cl.alloc {
-            crate::class::AllocKind::Fields => ObjKind::Fields(vec![0u32; cl.n_instance_slots as usize].into_boxed_slice()),
-            crate::class::AllocKind::Str => ObjKind::Str(JStr::Latin1(Box::new([]))),
-            crate::class::AllocKind::StrBuf => ObjKind::StrBuf(Vec::new()),
+            crate::class::AllocKind::Fields => ObjKind::Fields(crate::thin::Thin::zeroed(cl.n_instance_slots as usize)),
+            crate::class::AllocKind::Str => ObjKind::Str(JStr::Latin1(Default::default())),
+            crate::class::AllocKind::StrBuf => ObjKind::StrBuf(Box::default()),
         };
         self.heap.alloc(c, kind)
     }
@@ -690,14 +691,14 @@ impl Vm {
         let n = n as usize;
         let c = self.array_class_for(ty)?;
         let kind = match ty {
-            ArrTy::Int => ObjKind::ArrI(vec![0; n].into()),
-            ArrTy::Long => ObjKind::ArrJ(vec![0; n].into()),
-            ArrTy::Float => ObjKind::ArrF(vec![0.0; n].into()),
-            ArrTy::Double => ObjKind::ArrD(vec![0.0; n].into()),
-            ArrTy::Byte | ArrTy::Bool => ObjKind::ArrB(vec![0; n].into()),
-            ArrTy::Char => ObjKind::ArrC(vec![0; n].into()),
-            ArrTy::Short => ObjKind::ArrS(vec![0; n].into()),
-            ArrTy::Ref => ObjKind::ArrRef(vec![None; n].into()),
+            ArrTy::Int => ObjKind::ArrI(Thin::zeroed(n)),
+            ArrTy::Long => ObjKind::ArrJ(Thin::zeroed(n)),
+            ArrTy::Float => ObjKind::ArrF(Thin::zeroed(n)),
+            ArrTy::Double => ObjKind::ArrD(Thin::zeroed(n)),
+            ArrTy::Byte | ArrTy::Bool => ObjKind::ArrB(Thin::zeroed(n)),
+            ArrTy::Char => ObjKind::ArrC(Thin::zeroed(n)),
+            ArrTy::Short => ObjKind::ArrS(Thin::zeroed(n)),
+            ArrTy::Ref => ObjKind::ArrRef(Thin::zeroed(n)),
         };
         Ok(self.heap.alloc(c, kind))
     }
@@ -1306,7 +1307,7 @@ impl Vm {
                     return Err(self.throw("java/lang/NegativeArraySizeException", Some(&n.to_string())));
                 }
                 let ac = self.array_class_of(ec)?;
-                let o = self.heap.alloc(ac, ObjKind::ArrRef(vec![None; n as usize].into()));
+                let o = self.heap.alloc(ac, ObjKind::ArrRef(Thin::zeroed(n as usize)));
                 t.push(Value::Ref(Some(o)));
             }
             Insn::MultiANewArray(idx, dims) => {

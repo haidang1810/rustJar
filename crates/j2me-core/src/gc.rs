@@ -69,8 +69,8 @@ impl Vm {
         self.gc_count += 1;
         self.gc_requested = false;
         self.gc_live = self.heap.bytes;
-        // Collect again after the heap grows by half of what survived (at least gc_min_bytes in
-        // total): GC is cheap here (a few ms), RAM is what we save.
-        self.gc_next = self.config.gc_min_bytes.max(self.heap.bytes + self.heap.bytes / 2);
+        // Collect again after the heap grows by a fraction of what survived (at least gc_min_bytes
+        // in total): GC is cheap here (well under 1 ms a collection), RAM is what we save.
+        self.gc_next = self.config.gc_min_bytes.max(self.heap.bytes + self.heap.bytes / self.config.gc_growth_div.max(1));
     }
 }

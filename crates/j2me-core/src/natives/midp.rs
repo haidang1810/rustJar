@@ -113,7 +113,7 @@ fn display_flush(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
 /// A drawing target taken out of the heap for the duration of a native call.
 struct Target {
     obj: ObjId,
-    px: Box<[i32]>,
+    px: crate::thin::Thin<i32>,
     w: i32,
     /// Clip, inside the target, end exclusive.
     x1: i32,
@@ -598,14 +598,14 @@ fn make_image(vm: &mut Vm, t: &mut Thread, data: &[u8]) -> R {
     let int_arr = vm.load_class("[I").map_err(Flow::Error)?;
     let o = match img.pixels {
         crate::png::Pixels::Argb(argb) => {
-            let px = vm.heap.alloc(int_arr, ObjKind::ArrI(argb.into_boxed_slice()));
+            let px = vm.heap.alloc(int_arr, ObjKind::ArrI(argb.into()));
             vm.new_object(t, I, "(II[IZ)V", &[w, h, Value::Ref(Some(px)), Value::Int(0)])?
         }
         crate::png::Pixels::Indexed { palette, index } => {
             let byte_arr = vm.load_class("[B").map_err(Flow::Error)?;
             let ix: Box<[i8]> = index.into_iter().map(|b| b as i8).collect();
-            let ix = vm.heap.alloc(byte_arr, ObjKind::ArrB(ix));
-            let pal = vm.heap.alloc(int_arr, ObjKind::ArrI(palette.into_boxed_slice()));
+            let ix = vm.heap.alloc(byte_arr, ObjKind::ArrB(ix.into()));
+            let pal = vm.heap.alloc(int_arr, ObjKind::ArrI(palette.into()));
             vm.new_object(t, I, "(II[B[I)V", &[w, h, Value::Ref(Some(ix)), Value::Ref(Some(pal))])?
         }
     };
@@ -684,7 +684,7 @@ fn rms_list(vm: &mut Vm, _: &mut Thread, _: &[Value]) -> R {
     let names = vm.platform.rms_list();
     let c = vm.load_class("[Ljava/lang/String;").map_err(Flow::Error)?;
     let refs: Box<[crate::value::Ref]> = names.iter().map(|n| Some(vm.new_string(n))).collect();
-    Ok(Some(Value::Ref(Some(vm.heap.alloc(c, ObjKind::ArrRef(refs))))))
+    Ok(Some(Value::Ref(Some(vm.heap.alloc(c, ObjKind::ArrRef(refs.into()))))))
 }
 
 // ---------------------------------------------------------------- sockets
