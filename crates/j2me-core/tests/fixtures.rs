@@ -216,3 +216,54 @@ rms 1 3 1
 ");
     assert_eq!(host.err, "");
 }
+
+#[test]
+fn game_api_matches_reference() {
+    // GameTest.expected follows the MIDP 2.0 specification and its reference implementation
+    // (MicroEmulator 2.0.4 differs: it moves the reference pixel when the transform changes and
+    // does not rotate sprite bounds).
+    let mut vm = Vm::new(Box::new(Dir(fixtures())), VmConfig::default());
+    vm.start_midlet(Some("GameTest")).expect("start");
+    let mut host = Capture::default();
+    let mut now = 0;
+    run_until_idle(&mut vm, &mut host, &mut now);
+    assert_eq!(host.err, "");
+    let want = expected("GameTest");
+    for (i, (got, exp)) in host.out.lines().zip(want.lines()).enumerate() {
+        assert_eq!(got, exp, "line {}", i + 1);
+    }
+    assert_eq!(host.out.lines().count(), want.lines().count(), "line count
+{}", host.out);
+}
+
+#[test]
+fn game_canvas_buffers_and_key_states() {
+    let config = VmConfig { screen_width: 20, screen_height: 10, ..VmConfig::default() };
+    let mut vm = Vm::new(Box::new(Dir(fixtures())), config);
+    vm.start_midlet(Some("GameCanvasTest")).expect("start");
+    let mut host = Capture::default();
+    let mut now = 0;
+    assert_eq!(run_until_idle(&mut vm, &mut host, &mut now), Wake::OnInput, "{}", host.err);
+    assert_eq!(host.out, "drawn
+");
+    let px = |host: &Capture, x: usize, y: usize| host.frame[y * 20 + x] & 0xFF_FFFF;
+    // Left half flushed (red with a green box), right half still the initial white paint.
+    assert_eq!((px(&host, 0, 0), px(&host, 3, 4), px(&host, 9, 9), px(&host, 15, 5)), (0xFF0000, 0x00FF00, 0xFF0000, 0xFFFFFF));
+
+    // Game keys only change the key states (events suppressed); other keys still arrive.
+    host.out.clear();
+    vm.input(Input::KeyPressed(keys::UP));
+    vm.input(Input::KeyPressed(b'#' as i32));
+    vm.input(Input::KeyReleased(keys::UP));
+    vm.input(Input::KeyReleased(b'#' as i32));
+    vm.input(Input::KeyPressed(b'#' as i32));
+    vm.input(Input::KeyPressed(keys::FIRE));
+    vm.input(Input::KeyPressed(b'*' as i32));
+    assert_eq!(run_until_idle(&mut vm, &mut host, &mut now), Wake::OnInput, "{}", host.err);
+    // UP held (2); then nothing (UP released, latch read); then FIRE held (256).
+    assert_eq!(host.out, "pressed 35 states 2
+released 35
+pressed 35 states 0
+pressed 42 states 256
+");
+}

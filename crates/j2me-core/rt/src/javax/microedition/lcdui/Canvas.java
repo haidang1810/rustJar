@@ -34,6 +34,11 @@ public abstract class Canvas extends Displayable {
     static final int KEY_CLEAR = -8;
 
     boolean fullScreen;
+    /** Game-action bits (1 << action) of keys held down, and of keys pressed since the last
+     * GameCanvas.getKeyStates(). */
+    int keyStates, keyLatch;
+    /** GameCanvas(true): game-action keys do not call keyPressed/keyReleased/keyRepeated. */
+    boolean suppressGameKeys;
 
     protected Canvas() {
     }
@@ -110,6 +115,10 @@ public abstract class Canvas extends Displayable {
     }
 
     public int getGameAction(int keyCode) {
+        return gameAction0(keyCode);
+    }
+
+    static int gameAction0(int keyCode) {
         switch (keyCode) {
             case KEY_UP:
             case KEY_NUM2:
@@ -202,6 +211,19 @@ public abstract class Canvas extends Displayable {
                 softKey(code == KEY_SOFT_LEFT);
             }
             return;
+        }
+        int action = gameAction0(code);
+        if (action != 0) {
+            int bit = 1 << action;
+            if (type == EventLoop.KEY_PRESSED) {
+                keyStates |= bit;
+                keyLatch |= bit;
+            } else if (type == EventLoop.KEY_RELEASED) {
+                keyStates &= ~bit;
+            }
+            if (suppressGameKeys) {
+                return;
+            }
         }
         switch (type) {
             case EventLoop.KEY_PRESSED:
