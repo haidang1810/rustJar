@@ -5,6 +5,7 @@
 pub mod headless;
 pub mod net;
 pub mod png;
+pub mod savestate;
 pub mod store;
 
 use std::path::{Path, PathBuf};

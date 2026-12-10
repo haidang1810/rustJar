@@ -8,6 +8,7 @@
 mod audio;
 mod platform;
 mod settings;
+#[cfg(windows)]
 mod state;
 #[cfg(windows)]
 mod win;

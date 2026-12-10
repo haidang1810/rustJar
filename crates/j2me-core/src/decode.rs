@@ -127,6 +127,18 @@ pub struct Code {
     pub switches: Box<[Switch]>,
 }
 
+/// Empty code, standing in for a frame's code until it is decoded (save states).
+pub(crate) fn placeholder() -> std::rc::Rc<Code> {
+    std::rc::Rc::new(Code {
+        last_used: std::cell::Cell::new(0),
+        max_locals: 0,
+        max_stack: 0,
+        insns: Box::new([]),
+        handlers: Box::new([]),
+        switches: Box::new([]),
+    })
+}
+
 fn bad<T>(msg: String) -> Result<T, VmError> {
     Err(VmError::BadCode(msg))
 }

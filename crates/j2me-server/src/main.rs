@@ -28,7 +28,7 @@ fn usage() -> ! {
          --realtime        follow the wall clock (network games); implied by --stdin
          --saves DIR       keep record stores in DIR (default: in memory, lost at exit)
          --stdin           read commands from stdin, one per line:
-                             tap X Y | key CODE | type TEXT | shot FILE | quit
+                             tap X Y | key CODE | type TEXT | shot FILE | save FILE | load FILE | quit
        j2me-server compat [--ms N] [--out DIR] [--realtime] [--jobs N] <jar or directory>...
        j2me-server analyze <game.jar> [--missing]"
     );
@@ -122,6 +122,8 @@ fn spawn_stdin_reader() -> std::sync::mpsc::Receiver<Command> {
                 "key" => headless::parse_inputs(&format!("key:{rest}")).map(Command::Inputs),
                 "type" => headless::parse_inputs(&format!("text:{rest}")).map(Command::Inputs),
                 "shot" if !rest.is_empty() => Ok(Command::Shot(rest.to_string())),
+                "save" if !rest.is_empty() => Ok(Command::SaveState(rest.to_string())),
+                "load" if !rest.is_empty() => Ok(Command::LoadState(rest.to_string())),
                 "quit" | "exit" => Ok(Command::Quit),
                 _ => Err(format!("unknown command {line:?}")),
             };

@@ -39,6 +39,9 @@ pub enum Command {
     Inputs(Vec<(u64, Input)>),
     /// Save the current frame.
     Shot(String),
+    /// Save the VM state to a file / load it.
+    SaveState(String),
+    LoadState(String),
     Quit,
 }
 
@@ -105,6 +108,8 @@ pub fn run(
     let mut shot_n = 0;
     let mut exited = false;
     let wall = std::time::Instant::now();
+    // Added to the wall clock in real-time runs (moves after loading a state).
+    let mut clock_offset: i64 = 0;
     'run: while now < opts.run_ms {
         if let Some(rx) = live {
             while let Ok(cmd) = rx.try_recv() {
@@ -119,6 +124,20 @@ pub fn run(
                     Command::Shot(path) => match host.save(&path) {
                         Ok(()) => eprintln!("[shot] saved {path}"),
                         Err(e) => eprintln!("[shot] {path}: {e}"),
+                    },
+                    Command::SaveState(path) => match crate::savestate::save(vm, std::path::Path::new(&path)) {
+                        Ok(()) => eprintln!("[state] saved {path}"),
+                        Err(e) => eprintln!("[state] {path}: {e}"),
+                    },
+                    Command::LoadState(path) => match crate::savestate::load(vm, std::path::Path::new(&path)) {
+                        Ok(()) => {
+                            // Keep the clocks in step: the run's time jumps to the saved time.
+                            eprintln!("[state] loaded {path}");
+                            clock_offset = vm.now_ms() as i64 - wall.elapsed().as_millis() as i64;
+                            now = vm.now_ms();
+                            pending.clear();
+                        }
+                        Err(e) => eprintln!("[state] {path}: {e}"),
                     },
                     Command::Quit => break 'run,
                 }
@@ -148,11 +167,11 @@ pub fn run(
         let target = target.min(next_input).min(next_shot).min(opts.run_ms);
         if opts.realtime || live.is_some() {
             // Sleep until the target, but poll often: sockets and commands arrive meanwhile.
-            let real = wall.elapsed().as_millis() as u64;
+            let real = (wall.elapsed().as_millis() as i64 + clock_offset).max(0) as u64;
             if target > real {
                 std::thread::sleep(std::time::Duration::from_millis((target - real).min(10)));
             }
-            now = wall.elapsed().as_millis() as u64;
+            now = (wall.elapsed().as_millis() as i64 + clock_offset).max(0) as u64;
         } else {
             now = target.max(now + 1);
         }

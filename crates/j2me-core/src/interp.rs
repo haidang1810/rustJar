@@ -264,7 +264,7 @@ impl Vm {
     }
 
     /// The decoded code of a bytecode method, decoding it on first use.
-    fn method_code(&mut self, m: MethodId) -> JResult<Rc<Code>> {
+    pub(crate) fn method_code(&mut self, m: MethodId) -> JResult<Rc<Code>> {
         match &self.method(m).body {
             MethodBody::Bytecode(c) => return Ok(c.clone()),
             MethodBody::Lazy(_) => {}

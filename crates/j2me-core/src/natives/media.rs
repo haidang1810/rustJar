@@ -49,7 +49,7 @@ fn load(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let Some(sound) = sound else { return Ok(Some(Value::Int(-1))) };
     let id = vm.next_sound;
     vm.next_sound += 1;
-    vm.sound_durations.insert(id, sound.duration_us());
+    vm.sounds.insert(id, sound.clone());
     vm.platform.audio_load(id, sound);
     Ok(Some(Value::Int(id)))
 }
@@ -60,7 +60,7 @@ fn bytemuck_i8(s: &[i8]) -> &[u8] {
 }
 
 fn duration(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
-    let d = vm.sound_durations.get(&a[0].as_int()?).map_or(-1, |&d| d as i64);
+    let d = vm.sounds.get(&a[0].as_int()?).map_or(-1, |s| s.duration_us() as i64);
     Ok(Some(Value::Long(d)))
 }
 
@@ -76,7 +76,7 @@ fn stop(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
 
 fn close(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let h = a[0].as_int()?;
-    vm.sound_durations.remove(&h);
+    vm.sounds.remove(&h);
     vm.platform.audio_close(h);
     Ok(None)
 }

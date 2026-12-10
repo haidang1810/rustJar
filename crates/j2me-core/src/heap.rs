@@ -225,6 +225,18 @@ impl Heap {
         self.objs.len()
     }
 
+    /// Every slot, in index order (save states).
+    pub(crate) fn slots(&self) -> &[Option<Obj>] {
+        &self.objs
+    }
+
+    /// Replace the whole heap with `objs` (save states): indexes are kept, so object ids stay valid.
+    pub(crate) fn restore(&mut self, objs: Vec<Option<Obj>>) {
+        self.bytes = objs.iter().flatten().map(|o| kind_size(&o.kind)).sum();
+        self.free = (0..objs.len() as u32).rev().filter(|&i| objs[i as usize].is_none()).collect();
+        self.objs = objs;
+    }
+
     /// Push the references held by object `id` onto `out`. `ref_slots(class)` lists the
     /// reference fields of an instance.
     pub fn children<'a>(&self, id: ObjId, out: &mut Vec<ObjId>, ref_slots: impl Fn(ClassId) -> &'a [u16]) {

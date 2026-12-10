@@ -146,6 +146,65 @@ fn all_programs_survive_constant_gc() {
 }
 
 #[test]
+fn programs_continue_after_save_and_load_state() {
+    // Every few time slices: save, throw the VM away, load the state into a fresh VM and go on.
+    // Threads switch often (small quantum) so saves land in every kind of place: inside
+    // monitors, waits, sleeps, joins and class initializers.
+    for main in ["Basics", "Threads", "Library", "GcStress", "Fields"] {
+        let config = || VmConfig { slice_insns: 1_000, quantum_insns: 300, gc_min_bytes: 64 << 10, ..VmConfig::default() };
+        let mut vm = Vm::new(Box::new(Dir(fixtures())), config());
+        vm.start_main(main).expect("start");
+        let mut host = Capture::default();
+        let (mut now, mut slices, mut reloads) = (0, 0u32, 0u32);
+        loop {
+            match vm.run_until(now, &mut host).expect("vm error") {
+                Wake::Exited => break,
+                Wake::At(t) => now = t.max(now + 1),
+                Wake::OnInput => panic!("{main}: deadlock after {reloads} reloads
+{}", host.err),
+            }
+            slices += 1;
+            if slices % 3 == 0 {
+                let data = vm.save_state().expect("save");
+                vm = Vm::new(Box::new(Dir(fixtures())), config());
+                vm.load_state(&data).expect("load");
+                reloads += 1;
+            }
+            assert!(slices < 1_000_000, "{main}: did not finish");
+        }
+        assert!(reloads > 3, "{main}: only {reloads} reloads");
+        assert_matches_jvm(main, &host);
+        eprintln!("{main}: {reloads} reloads");
+    }
+}
+
+#[test]
+fn midlet_continues_after_load_state() {
+    // A MIDlet with RMS, events and painting: save after start, then load into a fresh VM.
+    let config = || VmConfig { screen_width: 64, screen_height: 48, app_properties: vec![("Test-Prop".into(), "hello".into())], ..VmConfig::default() };
+    let mut vm = Vm::new(Box::new(Dir(fixtures())), config());
+    vm.start_midlet(Some("MidletTest")).expect("start");
+    let mut host = Capture::default();
+    let mut now = 0;
+    assert_eq!(run_until_idle(&mut vm, &mut host, &mut now), Wake::OnInput, "{}", host.err);
+    let data = vm.save_state().expect("save");
+    let mut vm2 = Vm::new(Box::new(Dir(fixtures())), config());
+    vm2.load_state(&data).expect("load");
+    // The same input gives the same output in both.
+    let mut host2 = Capture::default();
+    let mut now2 = now;
+    for (v, h, n) in [(&mut vm, &mut host, &mut now), (&mut vm2, &mut host2, &mut now2)] {
+        h.out.clear();
+        v.input(Input::KeyPressed(keys::UP));
+        v.input(Input::PointerPressed(5, 6));
+        assert_eq!(run_until_idle(v, h, n), Wake::OnInput, "{}", h.err);
+    }
+    assert_eq!(host.out, host2.out);
+    assert!(host2.out.contains("rms 1 3 1"), "{}", host2.out);
+    assert_eq!(host.frame, host2.frame);
+}
+
+#[test]
 fn uncaught_exception_is_reported() {
     let out = run("Uncaught");
     assert_eq!(out.out, "before\n");

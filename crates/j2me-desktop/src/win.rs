@@ -1249,7 +1249,11 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                     Action::LoadState(p) => {
                         if let Some(sess) = session.as_mut() {
                             match (io.load)(sess, &p) {
-                                Ok(()) => with_state(|s| s.pixels.clear()).unwrap_or(()),
+                                Ok(()) => {
+                                    // The game's clock goes on from the saved time.
+                                    start = Instant::now() - std::time::Duration::from_millis(sess.vm.now_ms());
+                                    with_state(|s| s.held_vks.clear());
+                                }
                                 Err(e) => message(hwnd, &format!("Không tải được trạng thái:\n{e}"), true),
                             }
                         }

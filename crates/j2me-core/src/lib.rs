@@ -18,6 +18,7 @@ mod natives;
 mod platform;
 mod png;
 mod sched;
+mod snapshot;
 mod thin;
 mod value;
 
@@ -223,8 +224,8 @@ pub struct Vm {
     pub(crate) frame_ready: bool,
     pub(crate) glyphs: FxMap<(i32, u16), Glyph>,
     pub(crate) font_cache: FxMap<i32, (i32, i32)>,
-    /// Duration of each loaded sound (MMAPI player handle -> microseconds).
-    pub(crate) sound_durations: FxMap<i32, u64>,
+    /// Loaded sounds by MMAPI player handle (shared with the platform; kept for save states).
+    pub(crate) sounds: FxMap<i32, audio::Sound>,
     pub(crate) next_sound: i32,
     /// Main attributes of the jar manifest, read on first use.
     pub(crate) manifest: Option<Vec<(String, String)>>,
@@ -286,7 +287,7 @@ impl Vm {
             frame_ready: false,
             glyphs: FxMap::default(),
             font_cache: FxMap::default(),
-            sound_durations: FxMap::default(),
+            sounds: FxMap::default(),
             next_sound: 1,
             manifest: None,
             prof: None,

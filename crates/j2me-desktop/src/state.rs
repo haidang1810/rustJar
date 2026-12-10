@@ -1,16 +1,13 @@
-//! Save states: the whole VM written to a file and read back.
+//! Save states of the running game (Tệp ▸ Lưu / Tải trạng thái).
 
 use std::path::Path;
 
-#[cfg(windows)]
 use crate::win::Session;
 
-#[cfg(windows)]
-pub fn save(_s: &mut Session, _path: &Path) -> Result<(), String> {
-    Err("chưa hỗ trợ".into())
+pub fn save(s: &mut Session, path: &Path) -> Result<(), String> {
+    j2me_host::savestate::save(&mut s.vm, path)
 }
 
-#[cfg(windows)]
-pub fn load(_s: &mut Session, _path: &Path) -> Result<(), String> {
-    Err("chưa hỗ trợ".into())
+pub fn load(s: &mut Session, path: &Path) -> Result<(), String> {
+    j2me_host::savestate::load(&mut s.vm, path)
 }
