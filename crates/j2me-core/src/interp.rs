@@ -99,6 +99,32 @@ impl Thread {
     }
 }
 
+/// Take a monitor that is free or already held by `tid` (the lock word as in `sched`: owner
+/// thread in the high 16 bits, count in the low 16). False: contended, or the count would
+/// overflow; the general path handles it.
+#[inline(always)]
+fn monitor_try_enter(lock: &mut u32, tid: u32) -> bool {
+    if *lock == 0 {
+        *lock = (tid << 16) | 1;
+        true
+    } else if *lock >> 16 == tid && *lock & 0xFFFF != 0xFFFF {
+        *lock += 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// Release a monitor held by `tid`. False when it is not held by `tid` (general path throws).
+#[inline(always)]
+fn monitor_try_exit(lock: &mut u32, tid: u32) -> bool {
+    if *lock == 0 || *lock >> 16 != tid {
+        return false;
+    }
+    *lock = if *lock & 0xFFFF == 1 { 0 } else { *lock - 1 };
+    true
+}
+
 fn cond(c: Cond, v: i32) -> bool {
     match c {
         Cond::Eq => v == 0,
@@ -1104,7 +1130,8 @@ impl Vm {
                     let meth = self.method(target);
                     let MethodBody::Bytecode(callee) = &meth.body else { break };
                     let nargs = meth.n_args as usize;
-                    if meth.flags & ACC_SYNCHRONIZED != 0
+                    let synced = meth.flags & ACC_SYNCHRONIZED != 0;
+                    if (synced && meth.flags & ACC_STATIC != 0)
                         || len < sp_base + nargs
                         || t.frames.len() >= self.config.max_frames
                         || v[len - nargs..].iter().any(|x| x.is_wide())
@@ -1112,6 +1139,17 @@ impl Vm {
                         break;
                     }
                     let callee = callee.clone();
+                    // Synchronized instance methods (most library streams and collections):
+                    // take the receiver's monitor here when it is free or already ours.
+                    let sync = if synced {
+                        let Value::Ref(Some(o)) = v[len - nargs] else { break };
+                        if !monitor_try_enter(&mut self.heap.get_mut(o).lock, t.id) {
+                            break;
+                        }
+                        Some(o)
+                    } else {
+                        None
+                    };
                     callee.last_used.set(self.code_clock);
                     let new_base = len - nargs;
                     let locals_end = (new_base + callee.max_locals as usize).max(len);
@@ -1124,15 +1162,32 @@ impl Vm {
                         base: new_base as u32,
                         sp_base: locals_end as u32,
                         is_clinit: false,
-                        sync: None,
+                        sync,
                     });
                     *budget -= 1;
                     n += 1;
                     continue 'frame;
                 }
+                Insn::MonitorEnter | Insn::MonitorExit => {
+                    if len <= sp_base {
+                        break;
+                    }
+                    let Value::Ref(Some(o)) = v[len - 1] else { break };
+                    let lock = &mut self.heap.get_mut(o).lock;
+                    let ok = if matches!(insn, Insn::MonitorEnter) {
+                        monitor_try_enter(lock, t.id)
+                    } else {
+                        monitor_try_exit(lock, t.id)
+                    };
+                    if !ok {
+                        break;
+                    }
+                    v.truncate(len - 1);
+                    pc += 1;
+                }
                 Insn::Return | Insn::ReturnValue => {
                     let f = &t.frames[fi];
-                    if f.sync.is_some() || f.is_clinit || fi <= stop_depth || !plain_calls {
+                    if f.is_clinit || fi <= stop_depth || !plain_calls {
                         break;
                     }
                     let rv = if matches!(insn, Insn::ReturnValue) {
@@ -1143,6 +1198,11 @@ impl Vm {
                     } else {
                         None
                     };
+                    if let Some(o) = f.sync {
+                        if !monitor_try_exit(&mut self.heap.get_mut(o).lock, t.id) {
+                            break;
+                        }
+                    }
                     v.truncate(base);
                     if let Some(x) = rv {
                         v.push(x);
