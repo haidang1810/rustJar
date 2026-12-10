@@ -138,5 +138,5 @@ Liệt kê các lớp / hàm game dùng từ thư viện; `--missing` chỉ in n
 ## Giới hạn
 
 - Không có âm thanh (không cần trên máy chủ).
-- Font hệ thống: bản server vẽ chữ bằng ô vuông. Phần lớn game Việt dùng font ảnh riêng nên vẫn hiện đúng; game dùng font của máy (Form, TextBox…) thì chữ thành ô vuông trên ảnh chụp, nhưng game vẫn chạy bình thường.
+- Font hệ thống: bản server có sẵn font DejaVu Sans (thu gọn: chữ Latin, tiếng Việt đủ dấu, một số ký hiệu) cho chữ game vẽ bằng font của máy (Form, TextBox, nhãn phím mềm…), cùng cỡ với bản desktop. Ký tự ngoài bộ này (ví dụ chữ Trung) hiện thành ô vuông.
 - Không có `https://`.

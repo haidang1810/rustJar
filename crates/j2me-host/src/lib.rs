@@ -3,6 +3,7 @@
 //! scripted headless runs. Nothing here depends on a window system or a sound device.
 
 pub mod control;
+pub mod font;
 pub mod headless;
 pub mod net;
 pub mod png;
@@ -137,18 +138,24 @@ pub fn epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Record stores and TCP; fonts and sound are left to the core's defaults (box glyphs, silence).
-/// The desktop shell wraps it to add system fonts and sound.
+/// Record stores, TCP and built-in fonts ([`font`]); sound is left to the core's default
+/// (silence). The desktop shell wraps it to add system fonts and sound.
 pub struct HostPlatform {
     pub store: RmsStore,
     pub net: Net,
     waker: Waker,
+    /// Parsed on first use (the desktop shell draws with system fonts instead).
+    fonts: Option<font::Fonts>,
 }
 
 impl HostPlatform {
     pub fn new(store: RmsStore) -> HostPlatform {
         let waker = Waker::new();
-        HostPlatform { store, net: Net::new(waker), waker }
+        HostPlatform { store, net: Net::new(waker), waker, fonts: None }
+    }
+
+    fn fonts(&mut self) -> &font::Fonts {
+        self.fonts.get_or_insert_with(font::Fonts::new)
     }
 
     /// Signalled when a socket has news for the VM.
@@ -158,6 +165,12 @@ impl HostPlatform {
 }
 
 impl Platform for HostPlatform {
+    fn font_metrics(&mut self, font: i32) -> (i32, i32) {
+        self.fonts().metrics(font)
+    }
+    fn glyph(&mut self, font: i32, ch: u16) -> j2me_core::Glyph {
+        self.fonts().glyph(font, ch)
+    }
     fn rms_load(&mut self, name: &str) -> Option<Vec<u8>> {
         self.store.load(name)
     }

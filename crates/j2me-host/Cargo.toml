@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 j2me-core = { path = "../j2me-core" }
 miniz_oxide = "0.8"
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
