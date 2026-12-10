@@ -629,9 +629,16 @@ fn make_image(vm: &mut Vm, t: &mut Thread, data: &[u8]) -> R {
     Ok(Some(Value::Ref(Some(o))))
 }
 
-/// Palette form of ARGB pixels if there are at most 65536 colors: (indexes, palette). Indexes
-/// are u8 values when the palette has at most 256 entries (it is then padded to 256).
-fn compact(argb: &[i32]) -> Option<(Result<Vec<i8>, Vec<i16>>, Vec<i32>)> {
+/// Palette form of ARGB pixels: indexes and palette.
+enum Compact {
+    /// Up to 256 colors (palette padded to 256 entries).
+    Bytes(Vec<i8>, Vec<i32>),
+    /// Up to 65536 colors.
+    Shorts(Vec<i16>, Vec<i32>),
+}
+
+/// Palette form of ARGB pixels if there are at most 65536 colors.
+fn compact(argb: &[i32]) -> Option<Compact> {
     let mut map: crate::FxMap<i32, u16> = crate::FxMap::default();
     let mut pal: Vec<i32> = Vec::new();
     let mut idx: Vec<u16> = Vec::with_capacity(argb.len());
@@ -656,9 +663,9 @@ fn compact(argb: &[i32]) -> Option<(Result<Vec<i8>, Vec<i16>>, Vec<i32>)> {
     }
     if pal.len() <= 256 {
         pal.resize(256, 0);
-        return Some((Ok(idx.into_iter().map(|i| i as u8 as i8).collect()), pal));
+        return Some(Compact::Bytes(idx.into_iter().map(|i| i as u8 as i8).collect(), pal));
     }
-    Some((Err(idx.into_iter().map(|i| i as i16).collect()), pal))
+    Some(Compact::Shorts(idx.into_iter().map(|i| i as i16).collect(), pal))
 }
 
 /// An immutable Image object for ARGB pixels, in the most compact exact form.
@@ -666,13 +673,13 @@ fn new_compact_image(vm: &mut Vm, t: &mut Thread, w: i32, h: i32, argb: Vec<i32>
     let int_arr = vm.load_class("[I").map_err(Flow::Error)?;
     let (wv, hv) = (Value::Int(w), Value::Int(h));
     let o = match compact(&argb) {
-        Some((Ok(ix), pal)) => {
+        Some(Compact::Bytes(ix, pal)) => {
             let byte_arr = vm.load_class("[B").map_err(Flow::Error)?;
             let ix = vm.heap.alloc(byte_arr, ObjKind::ArrB(ix.into()));
             let pal = vm.heap.alloc(int_arr, ObjKind::ArrI(pal.into()));
             vm.new_object(t, I, "(II[B[I)V", &[wv, hv, Value::Ref(Some(ix)), Value::Ref(Some(pal))])?
         }
-        Some((Err(ix), pal)) => {
+        Some(Compact::Shorts(ix, pal)) => {
             let short_arr = vm.load_class("[S").map_err(Flow::Error)?;
             let ix = vm.heap.alloc(short_arr, ObjKind::ArrS(ix.into()));
             let pal = vm.heap.alloc(int_arr, ObjKind::ArrI(pal.into()));
