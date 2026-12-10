@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use j2me_core::{keys, ConsoleStream, Host, Input, Vm, Wake};
 
+use j2me_host::control::{self, Clock, Cmd, Hub, LogSink, Reply};
+
 use crate::settings::Settings;
 
 type HWND = isize;
@@ -227,22 +229,9 @@ extern "system" {
     ) -> isize;
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct SYSTEMTIME {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    ms: u16,
-}
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetLocalTime(t: *mut SYSTEMTIME);
     fn GetModuleHandleW(name: *const u16) -> isize;
     fn GlobalLock(h: HANDLE) -> *const u16;
     fn GlobalUnlock(h: HANDLE) -> i32;
@@ -310,10 +299,12 @@ const ID_EXIT: usize = 1005;
 const ID_RECENT: usize = 1100; // + index
 const ID_STATE_SLOT: usize = 1200; // + index into the game's save states, newest first
 const ID_STATE_FOLDER: usize = 1006;
-/// Save states kept per game (older ones are deleted).
-const MAX_STATES: usize = 10;
+use j2me_host::savestate::{list_states, new_state_path, state_label, states_dir, MAX_STATES};
 const ID_KEYPAD: usize = 2001;
 const ID_VIETNAMESE: usize = 2002;
+const ID_PAUSE: usize = 2003;
+const ID_SPEED: usize = 2300; // + index into SPEEDS
+const SPEEDS: [f64; 5] = [0.5, 1.0, 2.0, 4.0, 8.0];
 const ID_SCREEN: usize = 2100; // + index into SCREENS
 const ID_ZOOM: usize = 2200; // + factor
 
@@ -326,6 +317,8 @@ enum Action {
     SaveState,
     LoadState(PathBuf),
     Screen(u32, u32),
+    TogglePause,
+    Speed(f64),
     Exit,
 }
 
@@ -395,6 +388,9 @@ struct State {
     game: String,
     /// A short message drawn over the game, and when it disappears.
     toast: Option<(String, Instant)>,
+    /// Game clock (shown in the menu).
+    paused: bool,
+    speed: f64,
 }
 
 impl State {
@@ -498,9 +494,14 @@ impl State {
     }
 
     unsafe fn update_title(&self) {
-        let mut t = if self.game_loaded { format!("{} - J2ME", self.title) } else { "J2ME - chưa mở game".to_string() };
+        let mut t = if self.game_loaded { format!("{} - rustJar", self.title) } else { "rustJar - chưa mở game".to_string() };
         if self.vietnamese {
             t.push_str(" [gõ tiếng Việt]");
+        }
+        if self.game_loaded && self.paused {
+            t.push_str(" [tạm dừng]");
+        } else if self.game_loaded && self.speed != 1.0 {
+            t.push_str(&format!(" [x{}]", self.speed));
         }
         SetWindowTextW(self.hwnd, wide(&t).as_ptr());
     }
@@ -586,6 +587,14 @@ unsafe fn build_menu(s: &State) -> isize {
     item(opts, MF_STRING | check(s.keypad), ID_KEYPAD, "Hiện &bàn phím ảo");
     item(opts, MF_STRING | check(s.vietnamese), ID_VIETNAMESE, "&Gõ tiếng Việt (Unikey)");
     item(opts, MF_SEPARATOR, 0, "");
+    item(opts, MF_STRING | loaded | check(s.paused), ID_PAUSE, "&Tạm dừng game");
+    let speeds = CreatePopupMenu();
+    for (i, &x) in SPEEDS.iter().enumerate() {
+        let label = if x == 1.0 { "x1 (bình thường)".to_string() } else { format!("x{x}") };
+        item(speeds, MF_STRING | check(s.speed == x), ID_SPEED + i, &label);
+    }
+    item(opts, MF_POPUP, speeds as usize, "Tốc độ &game");
+    item(opts, MF_SEPARATOR, 0, "");
     let screens = CreatePopupMenu();
     for (i, &(w, h)) in SCREENS.iter().enumerate() {
         let label = if (w, h) == (240, 320) { format!("{w} x {h} (mặc định)") } else { format!("{w} x {h}") };
@@ -643,25 +652,9 @@ unsafe fn file_dialog(owner: HWND, save: bool, filter: &str, title: &str, dir: &
 }
 
 unsafe fn message(owner: HWND, text: &str, error: bool) {
-    MessageBoxW(owner, wide(text).as_ptr(), wide("J2ME").as_ptr(), if error { 0x10 } else { 0x40 });
+    MessageBoxW(owner, wide(text).as_ptr(), wide("rustJar").as_ptr(), if error { 0x10 } else { 0x40 });
 }
 
-/// Folder of a game's save states: the game's name, readable, minus characters Windows forbids.
-fn states_dir(game: &str) -> PathBuf {
-    let name: String = game
-        .chars()
-        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
-        .collect();
-    let name = name.trim_end_matches(['.', ' ']).to_string();
-    let base = crate::settings::data_dir().join("states");
-    let dir = base.join(if name.is_empty() { "game".to_string() } else { name });
-    // Earlier versions named the folder with escapes: move it once.
-    let old = base.join(j2me_host::store::encode_name(game));
-    if old != dir && old.is_dir() && !dir.exists() {
-        let _ = std::fs::rename(&old, &dir);
-    }
-    dir
-}
 
 unsafe fn on_command(h: HWND, id: usize) {
     // Dialogs run their own message loop: take what is needed from the state first.
@@ -698,6 +691,8 @@ unsafe fn on_command(h: HWND, id: usize) {
             toggle_vietnamese();
             None
         }
+        ID_PAUSE => Some(Action::TogglePause),
+        _ if (ID_SPEED..ID_SPEED + SPEEDS.len()).contains(&id) => Some(Action::Speed(SPEEDS[id - ID_SPEED])),
         _ if (ID_SCREEN..ID_SCREEN + SCREENS.len()).contains(&id) => {
             let (w, h) = SCREENS[id - ID_SCREEN];
             Some(Action::Screen(w, h))
@@ -716,48 +711,9 @@ unsafe fn on_command(h: HWND, id: usize) {
     }
 }
 
-/// Local date and time as "2026-12-10_14-05-33" (sortable, valid in file names).
-fn local_stamp() -> String {
-    let mut t = SYSTEMTIME::default();
-    // SAFETY: plain FFI call filling a struct.
-    unsafe { GetLocalTime(&mut t) };
-    format!("{:04}-{:02}-{:02}_{:02}-{:02}-{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
-}
 
-/// Save states of `game`, newest first (by file time).
-fn list_states(game: &str) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(states_dir(game)) else { return Vec::new() };
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("j2ms")))
-        .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
-        .collect();
-    v.sort_by_key(|x| std::cmp::Reverse(x.0));
-    v.into_iter().map(|(_, p)| p).collect()
-}
 
-/// "10/12/2026  14:05:33" from the date and time at the end of a state's file name
-/// ("2026-12-10_14-05-33.j2ms"; older versions wrote "<game> 2026-12-10 14.05.33.j2ms").
-fn state_label(path: &Path) -> String {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let tail: String = stem.chars().rev().take(19).collect::<Vec<_>>().into_iter().rev().collect();
-    let n: Vec<&str> = tail.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).collect();
-    match n[..] {
-        [y, mo, d, h, mi, se] if y.len() == 4 => format!("{d}/{mo}/{y}  {h}:{mi}:{se}"),
-        _ => stem.to_string(),
-    }
-}
 
-/// Where a new save state of `game` goes; the oldest ones beyond MAX_STATES are deleted.
-fn new_state_path(game: &str) -> Result<PathBuf, String> {
-    let dir = states_dir(game);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for old in list_states(game).into_iter().skip(MAX_STATES - 1) {
-        let _ = std::fs::remove_file(old);
-    }
-    Ok(dir.join(format!("{}.j2ms", local_stamp())))
-}
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     match msg {
@@ -1120,13 +1076,20 @@ unsafe fn paint(s: &State, dc: HDC) {
     DeleteObject(key_down);
 }
 
-struct WinHost;
+struct WinHost {
+    log: Option<LogSink>,
+    frames: u64,
+}
 
 impl Host for WinHost {
     fn console(&mut self, stream: ConsoleStream, text: &str) {
         j2me_host::print_console(stream, text);
+        if let Some(l) = &self.log {
+            l.write(text);
+        }
     }
     fn frame(&mut self, argb: &[u32], width: u32, height: u32) {
+        self.frames += 1;
         with_state(|s| {
             if width as i32 == s.sw && height as i32 == s.sh {
                 s.pixels.clear();
@@ -1178,7 +1141,7 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
             settings.screen = sz;
         }
         let inst = GetModuleHandleW(null());
-        let class = wide("j2me-emu");
+        let class = wide("rustjar");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -1248,8 +1211,10 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
             game_loaded: false,
             game: String::new(),
             toast: None,
+            paused: false,
+            speed: 1.0,
         };
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("J2ME").as_ptr(), WS_STYLE, x, y, w, h, 0, 0, inst, null_mut());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("rustJar").as_ptr(), WS_STYLE, x, y, w, h, 0, 0, inst, null_mut());
         if hwnd == 0 {
             return Err("CreateWindowExW failed".into());
         }
@@ -1273,8 +1238,14 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
         let hook = SetWindowsHookExW(13 /* WH_KEYBOARD_LL */, keyboard_hook, inst, 0);
 
         let mut session: Option<Session> = None;
-        let mut start = Instant::now();
-        let mut host = WinHost;
+        let mut clock = Clock::new();
+        // Remote control (rustjar-ctl): its own event wakes the loop when a command arrives.
+        let ctl_waker = j2me_host::Waker::new();
+        let hub = Hub::start("desktop", ctl_waker).map_err(|e| eprintln!("remote control unavailable: {e}")).ok();
+        let mut host = WinHost { log: hub.as_ref().map(|h| h.log_sink()), frames: 0 };
+        // Inputs from remote commands, at game-clock times.
+        let mut scheduled: Vec<(u64, Input)> = Vec::new();
+        let (mut fps, mut fps_at, mut fps_frames) = (0.0f64, Instant::now(), 0u64);
         // Stopping the running game: deadline (ms of its clock) and what comes next.
         let mut stopping: Option<(u64, Then)> = None;
         let mut to_open = initial;
@@ -1298,8 +1269,18 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                             refresh_menu(s);
                             InvalidateRect(s.hwnd, null(), 0);
                         });
+                        if let Some(h) = &hub {
+                            h.set_game(&sess.title);
+                        }
                         session = Some(sess);
-                        start = Instant::now();
+                        // A new game starts at time 0, running, at the chosen speed.
+                        clock = Clock::new();
+                        clock.set_speed(with_state(|s| {
+                            s.paused = false;
+                            s.speed
+                        })
+                        .unwrap_or(1.0));
+                        scheduled.clear();
                     }
                     Err(e) => message(hwnd, &format!("Không mở được game:\n{}\n\n{e}", p.display()), true),
                 }
@@ -1311,7 +1292,109 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let now = start.elapsed().as_millis() as u64;
+            let now = clock.now();
+            if let Some(h) = &hub {
+                for req in h.poll() {
+                    let cmd = req.cmd.clone();
+                    let Some(sess) = session.as_mut() else {
+                        let r = match cmd {
+                            Cmd::Open(p) => {
+                                with_state(|s| s.actions.push(Action::Open(PathBuf::from(p))));
+                                Reply::ok("opening")
+                            }
+                            Cmd::Quit => {
+                                with_state(|s| s.actions.push(Action::Exit));
+                                Reply::ok("bye")
+                            }
+                            Cmd::Info => Reply::ok("game=\n"),
+                            _ => Reply::err("no game is open (use: open JAR)"),
+                        };
+                        req.answer(r);
+                        continue;
+                    };
+                    if let Some(list) = control::inputs(&cmd) {
+                        for (dt, i) in list {
+                            scheduled.push((now + dt, i));
+                        }
+                        scheduled.sort_by_key(|x| x.0);
+                        req.answer(Reply::ok(""));
+                        continue;
+                    }
+                    let common = with_state(|s| {
+                        let frame = control::Frame { argb: &s.pixels, width: s.sw as u32, height: s.sh as u32 };
+                        control::execute_common(&mut sess.vm, Some(frame), &cmd, &req.data)
+                    })
+                    .flatten();
+                    if let Some(r) = common {
+                        req.answer(r);
+                        continue;
+                    }
+                    let r = match cmd {
+                        Cmd::Info => Reply::ok(control::info_lines(&sess.vm, &sess.title, &clock, fps)),
+                        Cmd::SaveState(path) => {
+                            let p = path.map(PathBuf::from).map_or_else(|| new_state_path(&sess.game), Ok);
+                            match p.and_then(|p| (io.save)(sess, &p).map(|_| p)) {
+                                Ok(p) => {
+                                    with_state(|s| {
+                                        s.show_toast(&format!("Đã lưu trạng thái  {}", state_label(&p)));
+                                        refresh_menu(s);
+                                    });
+                                    Reply::ok(format!("saved {}", p.display()))
+                                }
+                                Err(e) => Reply::err(e),
+                            }
+                        }
+                        Cmd::LoadState(path) => match path.map(PathBuf::from).or_else(|| list_states(&sess.game).into_iter().next()) {
+                            None => Reply::err("no save state"),
+                            Some(p) => match (io.load)(sess, &p) {
+                                Ok(()) => {
+                                    clock.set_now(sess.vm.now_ms());
+                                    scheduled.clear();
+                                    with_state(|s| {
+                                        s.held_vks.clear();
+                                        s.show_toast(&format!("Đã tải trạng thái  {}", state_label(&p)));
+                                    });
+                                    Reply::ok(format!("loaded {}", p.display()))
+                                }
+                                Err(e) => Reply::err(e),
+                            },
+                        },
+                        Cmd::Pause | Cmd::Resume => {
+                            let pause = matches!(cmd, Cmd::Pause);
+                            if pause { clock.pause() } else { clock.resume() }
+                            with_state(|s| {
+                                s.paused = pause;
+                                s.update_title();
+                                refresh_menu(s);
+                            });
+                            Reply::ok(if pause { "paused" } else { "running" })
+                        }
+                        Cmd::Speed(x) => {
+                            clock.set_speed(x);
+                            with_state(|s| {
+                                s.speed = x;
+                                s.update_title();
+                                refresh_menu(s);
+                            });
+                            Reply::ok(format!("speed {x}"))
+                        }
+                        Cmd::Open(p) => {
+                            with_state(|s| s.actions.push(Action::Open(PathBuf::from(p))));
+                            Reply::ok("opening")
+                        }
+                        Cmd::Restart => {
+                            with_state(|s| s.actions.push(Action::Restart));
+                            Reply::ok("restarting")
+                        }
+                        Cmd::Quit => {
+                            with_state(|s| s.actions.push(Action::Exit));
+                            Reply::ok("bye")
+                        }
+                        _ => Reply::err("unsupported"),
+                    };
+                    req.answer(r);
+                }
+            }
             let toast_left = with_state(|s| match &s.toast {
                 Some((_, until)) if Instant::now() >= *until => {
                     s.toast = None;
@@ -1345,6 +1428,26 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                         }
                     }
                     Action::Exit => Then::Exit,
+                    Action::TogglePause => {
+                        if session.is_some() {
+                            with_state(|s| {
+                                s.paused = !s.paused;
+                                if s.paused { clock.pause() } else { clock.resume() }
+                                s.update_title();
+                                refresh_menu(s);
+                            });
+                        }
+                        continue;
+                    }
+                    Action::Speed(x) => {
+                        clock.set_speed(x);
+                        with_state(|s| {
+                            s.speed = x;
+                            s.update_title();
+                            refresh_menu(s);
+                        });
+                        continue;
+                    }
                     Action::SaveState => {
                         if let Some(sess) = session.as_mut() {
                             match new_state_path(&sess.game).and_then(|p| (io.save)(sess, &p).map(|_| p)) {
@@ -1363,7 +1466,8 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                             match (io.load)(sess, &p) {
                                 Ok(()) => {
                                     // The game's clock goes on from the saved time.
-                                    start = Instant::now() - std::time::Duration::from_millis(sess.vm.now_ms());
+                                    clock.set_now(sess.vm.now_ms());
+                                    scheduled.clear();
                                     with_state(|s| {
                                         s.held_vks.clear();
                                         s.show_toast(&format!("Đã tải trạng thái  {}", state_label(&p)));
@@ -1385,7 +1489,11 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                         if let Some(sess) = session.as_mut() {
                             sess.vm.input(Input::Destroy);
                         }
-                        stopping = Some((now + 1500, then));
+                        // The game must run to stop: no pause, normal speed.
+                        clock.resume();
+                        clock.set_speed(1.0);
+                        with_state(|s| s.paused = false);
+                        stopping = Some((clock.now() + 1500, then));
                     }
                     // Already stopping: the latest request wins (Exit always does).
                     (Some(_), Some(_)) => {
@@ -1402,17 +1510,38 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
             }
             let Some(sess) = session.as_mut() else {
                 if to_open.is_none() {
-                    MsgWaitForMultipleObjects(0, null(), 0, INFINITE, QS_ALLINPUT);
+                    let h = [ctl_waker.0];
+                    MsgWaitForMultipleObjects(1, h.as_ptr(), 0, INFINITE, QS_ALLINPUT);
                 }
                 continue;
             };
             for i in inputs {
                 sess.vm.input(i);
             }
+            while scheduled.first().is_some_and(|x| x.0 <= now) {
+                sess.vm.input(scheduled.remove(0).1);
+            }
+            if clock.paused() && stopping.is_none() {
+                // Nothing runs: wait for the user, a remote command or the toast to go.
+                let h = [ctl_waker.0, timer];
+                let mut n = 1;
+                if let (Some(ms), true) = (toast_left, timer != 0) {
+                    let due: i64 = -(ms as i64 * 10_000);
+                    SetWaitableTimer(timer, &due, 0, null(), null(), 0);
+                    n = 2;
+                }
+                MsgWaitForMultipleObjects(n, h.as_ptr(), 0, INFINITE, QS_ALLINPUT);
+                continue;
+            }
             if !pasted.is_empty() {
                 sess.vm.input_text(&pasted);
             }
             let wake = sess.vm.run_until(now, &mut host).map_err(|e| format!("vm error: {e}"));
+            if fps_at.elapsed().as_millis() >= 1000 {
+                fps = (host.frames - fps_frames) as f64 / fps_at.elapsed().as_secs_f64();
+                fps_frames = host.frames;
+                fps_at = Instant::now();
+            }
             let wake = match wake {
                 Ok(w) => w,
                 Err(e) => {
@@ -1423,6 +1552,10 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
             let finished = matches!(wake, Wake::Exited) || stopping.as_ref().is_some_and(|s| now >= s.0);
             if finished {
                 session = None;
+                scheduled.clear();
+                if let Some(h) = &hub {
+                    h.set_game("");
+                }
                 with_state(|s| {
                     s.game_loaded = false;
                     s.pixels.clear();
@@ -1448,10 +1581,13 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                 Some((d, _)) => wait_ms.min(d.saturating_sub(now)),
                 None => wait_ms,
             };
-            let wait_ms = wait_ms.min(toast_left.unwrap_or(u64::MAX));
-            // Wake on window messages, socket or sound news, or the VM's next deadline.
-            let mut handles = [sess.waker, 0];
-            let mut n = if sess.waker != 0 { 1 } else { 0 };
+            let wait_ms = wait_ms.min(scheduled.first().map_or(u64::MAX, |x| x.0.saturating_sub(now)));
+            // Game-clock time to real time; the toast is in real time.
+            let wait_ms = clock.real_ms(wait_ms).min(toast_left.unwrap_or(u64::MAX));
+            // Wake on window messages, socket or sound news, remote commands or the VM's next
+            // deadline.
+            let mut handles = [ctl_waker.0, sess.waker, 0];
+            let mut n = if sess.waker != 0 { 2 } else { 1 };
             let mut timeout = INFINITE;
             if wait_ms != u64::MAX {
                 if timer != 0 {

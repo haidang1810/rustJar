@@ -1,10 +1,10 @@
-//! j2me-server: the emulator without a window or sound, for servers and automated testing.
+//! rustjar-server: the rustJar emulator without a window or sound, for servers and automated testing.
 //!
-//! - `j2me-server run [options] game.jar`: run a MIDlet, feed it scripted or stdin input, save
+//! - `rustjar-server run [options] game.jar`: run a MIDlet, feed it scripted or stdin input, save
 //!   frames as PNG.
-//! - `j2me-server compat [options] <jars or directories>`: run many jars, one process each, and
+//! - `rustjar-server compat [options] <jars or directories>`: run many jars, one process each, and
 //!   write a compatibility table with a screenshot and a log per game.
-//! - `j2me-server analyze game.jar [--missing]`: APIs a jar uses that the emulator lacks.
+//! - `rustjar-server analyze game.jar [--missing]`: APIs a jar uses that the emulator lacks.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use j2me_host::{HostPlatform, RmsStore};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: j2me-server run [options] <game.jar>
+        "usage: rustjar-server run [options] <game.jar>
          --size WxH        screen size (default 240x320)
          --midlet <class>  MIDlet class (default: MIDlet-1 of the manifest)
          --ms N            stop after N ms (default: when the MIDlet exits)
@@ -27,10 +27,11 @@ fn usage() -> ! {
          --type text@ms    type characters (repeatable)
          --realtime        follow the wall clock (network games); implied by --stdin
          --saves DIR       keep record stores in DIR (default: in memory, lost at exit)
+         --ctl             allow remote control with rustjar-ctl (implies --realtime)
          --stdin           read commands from stdin, one per line:
                              tap X Y | key CODE | type TEXT | shot FILE | save FILE | load FILE | quit
-       j2me-server compat [--ms N] [--out DIR] [--realtime] [--jobs N] <jar or directory>...
-       j2me-server analyze <game.jar> [--missing]"
+       rustjar-server compat [--ms N] [--out DIR] [--realtime] [--jobs N] <jar or directory>...
+       rustjar-server analyze <game.jar> [--missing]"
     );
     std::process::exit(2);
 }
@@ -53,7 +54,7 @@ fn main() {
 fn run(args: &[String]) {
     let mut config = VmConfig { epoch_ms: j2me_host::epoch_ms(), ..VmConfig::default() };
     let (mut jar, mut midlet, mut out, mut saves) = (None, None, None, None);
-    let (mut run_ms, mut every, mut realtime, mut stdin) = (u64::MAX, 0u64, false, false);
+    let (mut run_ms, mut every, mut realtime, mut stdin, mut ctl) = (u64::MAX, 0u64, false, false, false);
     let mut script = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -71,6 +72,7 @@ fn run(args: &[String]) {
             "--every" => every = val().parse().unwrap_or_else(|_| usage()),
             "--realtime" => realtime = true,
             "--stdin" => stdin = true,
+            "--ctl" => ctl = true,
             "--saves" => saves = Some(PathBuf::from(val())),
             "--tap" | "--key" | "--type" => {
                 let v = val();
@@ -90,18 +92,22 @@ fn run(args: &[String]) {
     if midlet.is_none() {
         midlet = j2me_host::pick_midlet(&jar).unwrap_or_else(|e| fail(e));
     }
+    let game = jar_path.file_stem().and_then(|s| s.to_str()).unwrap_or("game").to_string();
     let mut vm = Vm::new(Box::new(jar), config);
     let store = match saves {
         Some(dir) => RmsStore::in_dir(dir),
         None => RmsStore::in_memory(),
     };
-    vm.set_platform(Box::new(HostPlatform::new(store)));
+    let platform = HostPlatform::new(store);
+    let waker = platform.waker();
+    vm.set_platform(Box::new(platform));
     if let Err(e) = vm.start_midlet(midlet.as_deref()) {
         fail(e);
     }
     let rx = stdin.then(spawn_stdin_reader);
-    let opts = headless::Options { run_ms, out, every_ms: every, realtime };
-    match headless::run(&mut vm, &opts, script, rx.as_ref(), &mut |_, _| {}) {
+    let hub = if ctl { Some(j2me_host::control::Hub::start("server", waker).unwrap_or_else(|e| fail(format!("control: {e}")))) } else { None };
+    let opts = headless::Options { run_ms, out, every_ms: every, realtime, game };
+    match headless::run(&mut vm, &opts, script, rx.as_ref(), hub.as_ref(), &mut |_, _| {}) {
         Ok(o) if o.exited => eprintln!("[run] MIDlet exited"),
         Ok(_) => {}
         Err(e) => fail(e),

@@ -1,6 +1,6 @@
-//! j2me-emu: desktop shell.
+//! rustjar: the rustJar emulator for the desktop.
 //!
-//! - `j2me-emu game.jar`: run a MIDlet in a window.
+//! - `rustjar game.jar`: run a MIDlet in a window (no jar: pick one from the menu).
 //! - `--shot`: run headless on a virtual clock and save frames (testing).
 //! - `--main`: run a plain CLDC `main(String[])` class (tests, benchmarks).
 //! - `--analyze`: report the APIs a jar needs that the VM lacks.
@@ -117,7 +117,7 @@ impl Host for ConsoleHost {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: j2me-emu [options] [game.jar]   (no jar: open the window and pick one)
+        "usage: rustjar [options] [game.jar]   (no jar: open the window and pick one)
 options: --size WxH        screen size (default 240x320)
          --scale N         window zoom (default: largest that fits)
          --midlet <class>  MIDlet class (default: MIDlet-1 of the manifest)
@@ -129,8 +129,8 @@ options: --size WxH        screen size (default 240x320)
            --type text@ms  type characters (repeatable)
            --real-saves    start from a copy of the window's saves (never written)
            --realtime      follow the wall clock (needed for network games)
-       j2me-emu --main <ClassName> <classpath>
-       j2me-emu --analyze <game.jar> [--missing]"
+       rustjar --main <ClassName> <classpath>
+       rustjar --analyze <game.jar> [--missing]"
     );
     std::process::exit(2);
 }
@@ -168,7 +168,7 @@ fn game_name(path: &std::path::Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("game").to_string()
 }
 
-/// `j2me-emu [options] [game.jar]`
+/// `rustjar [options] [game.jar]`
 fn run_midlet(args: &[String]) {
     let (mut jar, mut midlet, mut shot, mut run_ms, mut every) = (None, None, None, 5000u64, 0u64);
     let mut size: Option<(u32, u32)> = None;
@@ -228,7 +228,7 @@ fn run_midlet(args: &[String]) {
     if let Err(e) = vm.start_midlet(midlet.as_deref()) {
         fail(e);
     }
-    let opts = headless::Options { run_ms, out: Some(out), every_ms: every, realtime };
+    let opts = headless::Options { run_ms, out: Some(out), every_ms: every, realtime, game: game.clone() };
     let profile = std::env::var_os("J2ME_PROFILE").is_some();
     let mut next_mem = 0u64;
     let mut mem_report = |vm: &Vm, now: u64| {
@@ -248,7 +248,7 @@ fn run_midlet(args: &[String]) {
             );
         }
     };
-    if let Err(e) = headless::run(&mut vm, &opts, script, None, &mut mem_report) {
+    if let Err(e) = headless::run(&mut vm, &opts, script, None, None, &mut mem_report) {
         fail(e);
     }
     eprint!("{}", vm.profile_report());
@@ -293,7 +293,7 @@ fn run_window(jar: Option<PathBuf>, size: Option<(u32, u32)>, scale: Option<u32>
 
 #[cfg(not(windows))]
 fn run_window(_: Option<PathBuf>, _: Option<(u32, u32)>, _: Option<u32>, _: Option<String>) {
-    fail("the window is only implemented on Windows; use --shot or j2me-server");
+    fail("the window is only implemented on Windows; use --shot or rustjar-server");
 }
 
 /// Started from Explorer, the program got a console window of its own: hide it. From a terminal

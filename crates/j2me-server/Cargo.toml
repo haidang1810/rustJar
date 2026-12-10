@@ -1,12 +1,12 @@
 [package]
 name = "j2me-server"
-description = "Headless J2ME emulator: runs MIDlets without a window, saves frames, tests jars in bulk"
+description = "rustJar headless server: runs MIDlets without a window, saves frames, tests jars in bulk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "j2me-server"
+name = "rustjar-server"
 path = "src/main.rs"
 
 [dependencies]

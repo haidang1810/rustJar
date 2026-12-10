@@ -19,17 +19,9 @@ impl RmsStore {
         RmsStore { dir: Some(dir), mem: MemPlatform::default() }
     }
 
-    /// The default save directory of `game`: `%LOCALAPPDATA%\j2me-emu\rms\<game>` on Windows,
-    /// `$XDG_DATA_HOME/j2me-emu/rms/<game>` (or `~/.local/share/...`) elsewhere.
+    /// The default save directory of `game`: `<data dir>/rms/<game>` (see `crate::data_dir`).
     pub fn default_dir(game: &str) -> PathBuf {
-        let base = if cfg!(windows) {
-            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-        } else {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-        };
-        base.unwrap_or_else(|| PathBuf::from(".")).join("j2me-emu").join("rms").join(encode_name(game))
+        crate::data_dir().join("rms").join(encode_name(game))
     }
 
     /// In memory, starting as a copy of the stores in `dir` (which is never written).

@@ -54,6 +54,8 @@ pub struct Options {
     pub every_ms: u64,
     /// Follow the wall clock (network games) instead of jumping between wake-up times.
     pub realtime: bool,
+    /// Game name (save-state folder, `rustjar-ctl devices`).
+    pub game: String,
 }
 
 /// What a run produced.
@@ -68,11 +70,15 @@ struct FrameHost {
     width: u32,
     height: u32,
     frames: u64,
+    log: Option<crate::control::LogSink>,
 }
 
 impl Host for FrameHost {
     fn console(&mut self, stream: ConsoleStream, text: &str) {
         crate::print_console(stream, text);
+        if let Some(l) = &self.log {
+            l.write(text);
+        }
     }
     fn frame(&mut self, argb: &[u32], width: u32, height: u32) {
         self.frame.clear();
@@ -92,35 +98,103 @@ impl FrameHost {
     }
 }
 
-/// Run the VM. `on_tick(vm, now)` is called after every time slice (for statistics).
+fn insert(pending: &mut std::collections::VecDeque<Scripted>, now: u64, list: Vec<(u64, Input)>) {
+    for (dt, input) in list {
+        let s = Scripted { at_ms: now + dt, input };
+        let i = pending.partition_point(|p| p.at_ms <= s.at_ms);
+        pending.insert(i, s);
+    }
+}
+
+/// Run the VM. `live`: commands from stdin; `ctl`: remote control (rustjar-ctl). With either,
+/// or `realtime`, the game follows the wall clock. `on_tick(vm, now)` is called after every
+/// time slice (for statistics).
 pub fn run(
     vm: &mut Vm,
     opts: &Options,
     mut script: Vec<Scripted>,
     live: Option<&Receiver<Command>>,
+    ctl: Option<&crate::control::Hub>,
     on_tick: &mut dyn FnMut(&Vm, u64),
 ) -> Result<Outcome, String> {
+    use crate::control::{self, Cmd, Reply};
     script.sort_by_key(|s| s.at_ms);
     let mut pending: std::collections::VecDeque<Scripted> = script.into();
-    let mut host = FrameHost { frame: Vec::new(), width: 0, height: 0, frames: 0 };
+    let mut host = FrameHost { frame: Vec::new(), width: 0, height: 0, frames: 0, log: ctl.map(|h| h.log_sink()) };
     let mut now = 0u64;
     let mut next_shot = if opts.every_ms > 0 { opts.every_ms } else { u64::MAX };
     let mut shot_n = 0;
     let mut exited = false;
     let wall = std::time::Instant::now();
-    // Added to the wall clock in real-time runs (moves after loading a state).
-    let mut clock_offset: i64 = 0;
+    let realtime = opts.realtime || live.is_some() || ctl.is_some();
+    let mut clock = control::Clock::new();
+    // Frames per second, measured over the last second.
+    let (mut fps, mut fps_at, mut fps_frames) = (0.0f64, std::time::Instant::now(), 0u64);
+    if let Some(h) = ctl {
+        h.set_game(&opts.game);
+    }
     'run: while now < opts.run_ms {
+        if let Some(hub) = ctl {
+            for req in hub.poll() {
+                let cmd = req.cmd.clone();
+                if let Some(list) = control::inputs(&cmd) {
+                    insert(&mut pending, now, list);
+                    req.answer(Reply::ok(""));
+                    continue;
+                }
+                let frame = control::Frame { argb: &host.frame, width: host.width, height: host.height };
+                if let Some(r) = control::execute_common(vm, Some(frame), &cmd, &req.data) {
+                    req.answer(r);
+                    continue;
+                }
+                let r = match cmd {
+                    Cmd::Info => Reply::ok(control::info_lines(vm, &opts.game, &clock, fps)),
+                    Cmd::SaveState(path) => Reply::from(
+                        path.map(std::path::PathBuf::from)
+                            .map_or_else(|| crate::savestate::new_state_path(&opts.game), Ok)
+                            .and_then(|p| crate::savestate::save(vm, &p).map(|_| format!("saved {}", p.display()))),
+                    ),
+                    Cmd::LoadState(path) => {
+                        let p = path.map(std::path::PathBuf::from).or_else(|| crate::savestate::list_states(&opts.game).into_iter().next());
+                        match p {
+                            None => Reply::err("no save state"),
+                            Some(p) => match crate::savestate::load(vm, &p) {
+                                Ok(()) => {
+                                    clock.set_now(vm.now_ms());
+                                    now = vm.now_ms();
+                                    pending.clear();
+                                    Reply::ok(format!("loaded {}", p.display()))
+                                }
+                                Err(e) => Reply::err(e),
+                            },
+                        }
+                    }
+                    Cmd::Pause => {
+                        clock.pause();
+                        Reply::ok("paused")
+                    }
+                    Cmd::Resume => {
+                        clock.resume();
+                        Reply::ok("running")
+                    }
+                    Cmd::Speed(x) => {
+                        clock.set_speed(x);
+                        Reply::ok(format!("speed {x}"))
+                    }
+                    Cmd::Quit => {
+                        req.answer(Reply::ok("bye"));
+                        break 'run;
+                    }
+                    Cmd::Open(_) | Cmd::Restart => Reply::err("not available in rustjar-server: start another run"),
+                    _ => Reply::err("unsupported"),
+                };
+                req.answer(r);
+            }
+        }
         if let Some(rx) = live {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
-                    Command::Inputs(list) => {
-                        for (dt, input) in list {
-                            let s = Scripted { at_ms: now + dt, input };
-                            let i = pending.partition_point(|p| p.at_ms <= s.at_ms);
-                            pending.insert(i, s);
-                        }
-                    }
+                    Command::Inputs(list) => insert(&mut pending, now, list),
                     Command::Shot(path) => match host.save(&path) {
                         Ok(()) => eprintln!("[shot] saved {path}"),
                         Err(e) => eprintln!("[shot] {path}: {e}"),
@@ -131,9 +205,9 @@ pub fn run(
                     },
                     Command::LoadState(path) => match crate::savestate::load(vm, std::path::Path::new(&path)) {
                         Ok(()) => {
-                            // Keep the clocks in step: the run's time jumps to the saved time.
+                            // The run's time jumps to the saved time.
                             eprintln!("[state] loaded {path}");
-                            clock_offset = vm.now_ms() as i64 - wall.elapsed().as_millis() as i64;
+                            clock.set_now(vm.now_ms());
                             now = vm.now_ms();
                             pending.clear();
                         }
@@ -146,7 +220,16 @@ pub fn run(
         while pending.front().is_some_and(|s| s.at_ms <= now) {
             vm.input(pending.pop_front().unwrap().input);
         }
+        if clock.paused() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
         let wake = vm.run_until(now, &mut host).map_err(|e| format!("vm error at {now} ms: {e}"))?;
+        if fps_at.elapsed().as_millis() >= 1000 {
+            fps = (host.frames - fps_frames) as f64 / fps_at.elapsed().as_secs_f64();
+            fps_frames = host.frames;
+            fps_at = std::time::Instant::now();
+        }
         if now >= next_shot && !host.frame.is_empty() {
             if let Some(out) = &opts.out {
                 shot_n += 1;
@@ -165,13 +248,13 @@ pub fn run(
             Wake::OnInput => u64::MAX,
         };
         let target = target.min(next_input).min(next_shot).min(opts.run_ms);
-        if opts.realtime || live.is_some() {
+        if realtime {
             // Sleep until the target, but poll often: sockets and commands arrive meanwhile.
-            let real = (wall.elapsed().as_millis() as i64 + clock_offset).max(0) as u64;
-            if target > real {
-                std::thread::sleep(std::time::Duration::from_millis((target - real).min(10)));
+            let cur = clock.now();
+            if target > cur {
+                std::thread::sleep(std::time::Duration::from_millis(clock.real_ms(target - cur).min(10)));
             }
-            now = (wall.elapsed().as_millis() as i64 + clock_offset).max(0) as u64;
+            now = clock.now();
         } else {
             now = target.max(now + 1);
         }

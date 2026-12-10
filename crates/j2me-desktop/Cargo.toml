@@ -1,12 +1,12 @@
 [package]
 name = "j2me-desktop"
-description = "Desktop shell for the J2ME emulator"
+description = "rustJar: J2ME emulator for the desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "j2me-emu"
+name = "rustjar"
 path = "src/main.rs"
 
 [dependencies]

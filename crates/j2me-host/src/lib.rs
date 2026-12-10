@@ -1,7 +1,8 @@
-//! Host services shared by the desktop emulator (`j2me-emu`) and the headless server
-//! (`j2me-server`): reading jars from disk, record stores as files, TCP sockets, PNG output and
+//! Host services shared by the rustJar desktop emulator (`rustjar`) and the headless server
+//! (`rustjar-server`): reading jars from disk, record stores as files, TCP sockets, PNG output and
 //! scripted headless runs. Nothing here depends on a window system or a sound device.
 
+pub mod control;
 pub mod headless;
 pub mod net;
 pub mod png;
@@ -103,6 +104,30 @@ pub fn print_console(stream: ConsoleStream, text: &str) {
             let _ = std::io::stderr().write_all(text.as_bytes());
         }
     }
+}
+
+/// Per-user data folder (settings, saves, save states): `%LOCALAPPDATA%\rustJar` on Windows,
+/// `$XDG_DATA_HOME/rustjar` (or `~/.local/share/rustjar`) elsewhere.
+pub fn data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+        }
+        .unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join(if cfg!(windows) { "rustJar" } else { "rustjar" });
+        // Earlier versions used "j2me-emu": move it once, saves included.
+        let old = base.join("j2me-emu");
+        if !dir.exists() && old.is_dir() {
+            let _ = std::fs::rename(&old, &dir);
+        }
+        dir
+    })
+    .clone()
 }
 
 pub fn epoch_ms() -> u64 {

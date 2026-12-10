@@ -354,6 +354,26 @@ struct Loaded {
 }
 
 impl Vm {
+    /// Phone screen size given to the MIDlet.
+    pub fn screen_size(&self) -> (u32, u32) {
+        (self.config.screen_width, self.config.screen_height)
+    }
+
+    /// Names of the record stores (through the platform).
+    pub fn rms_names(&mut self) -> Vec<String> {
+        self.platform.rms_list()
+    }
+
+    /// A record store file's bytes.
+    pub fn rms_read(&mut self, name: &str) -> Option<Vec<u8>> {
+        self.platform.rms_load(name)
+    }
+
+    /// Replace (or with None delete) a record store file.
+    pub fn rms_write(&mut self, name: &str, data: Option<&[u8]>) {
+        self.platform.rms_save(name, data)
+    }
+
     /// The virtual clock (ms since the MIDlet started, across save states).
     pub fn now_ms(&self) -> u64 {
         self.now_ms

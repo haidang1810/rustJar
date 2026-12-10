@@ -1,4 +1,4 @@
-//! User settings of the window, kept in `<data dir>/j2me-emu/settings.ini` as `key=value` lines.
+//! User settings of the window, kept in `<data dir>/settings.ini` (see j2me_host::data_dir) as `key=value` lines.
 
 use std::path::PathBuf;
 
@@ -24,7 +24,7 @@ impl Default for Settings {
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("j2me-emu")
+    j2me_host::data_dir()
 }
 
 fn path() -> PathBuf {

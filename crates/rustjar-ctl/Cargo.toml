@@ -1,0 +1,13 @@
+[package]
+name = "rustjar-ctl"
+description = "rustJar remote control: drive running emulators from scripts and bots (like adb)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustjar-ctl"
+path = "src/main.rs"
+
+[dependencies]
+j2me-host = { path = "../j2me-host" }

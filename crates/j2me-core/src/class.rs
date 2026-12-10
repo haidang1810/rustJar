@@ -228,7 +228,7 @@ impl ClassDef {
 }
 
 impl Vm {
-    /// Rough breakdown of class metadata memory (for tuning; see `j2me-emu --analyze`).
+    /// Rough breakdown of class metadata memory (for tuning; see `rustjar --analyze`).
     pub fn metadata_report(&self) -> String {
         let (mut insns, mut handlers, mut switch_entries, mut consts, mut utf8, mut resolved) = (0, 0, 0, 0, 0, 0);
         let (mut methods, mut vt, mut vmap, mut lazy_bytes, mut clinit_insns, mut evicted) = (0, 0, 0, 0, 0, 0);
