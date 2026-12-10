@@ -227,8 +227,22 @@ extern "system" {
     ) -> isize;
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct SYSTEMTIME {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetLocalTime(t: *mut SYSTEMTIME);
     fn GetModuleHandleW(name: *const u16) -> isize;
     fn GlobalLock(h: HANDLE) -> *const u16;
     fn GlobalUnlock(h: HANDLE) -> i32;
@@ -247,6 +261,7 @@ extern "system" {
     fn DragAcceptFiles(h: HWND, accept: i32);
     fn DragQueryFileW(drop: isize, i: u32, buf: *mut u16, n: u32) -> u32;
     fn DragFinish(drop: isize);
+    fn ShellExecuteW(h: HWND, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
 }
 
 const WM_DESTROY: u32 = 0x0002;
@@ -291,9 +306,12 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
 const ID_OPEN: usize = 1001;
 const ID_RESTART: usize = 1002;
 const ID_SAVE_STATE: usize = 1003;
-const ID_LOAD_STATE: usize = 1004;
 const ID_EXIT: usize = 1005;
 const ID_RECENT: usize = 1100; // + index
+const ID_STATE_SLOT: usize = 1200; // + index into the game's save states, newest first
+const ID_STATE_FOLDER: usize = 1006;
+/// Save states kept per game (older ones are deleted).
+const MAX_STATES: usize = 10;
 const ID_KEYPAD: usize = 2001;
 const ID_VIETNAMESE: usize = 2002;
 const ID_SCREEN: usize = 2100; // + index into SCREENS
@@ -305,7 +323,7 @@ const SCREENS: [(u32, u32); 7] = [(128, 160), (176, 208), (176, 220), (240, 320)
 enum Action {
     Open(PathBuf),
     Restart,
-    SaveState(PathBuf),
+    SaveState,
     LoadState(PathBuf),
     Screen(u32, u32),
     Exit,
@@ -375,6 +393,8 @@ struct State {
     game_loaded: bool,
     /// Short name of the running game (for save-state file names).
     game: String,
+    /// A short message drawn over the game, and when it disappears.
+    toast: Option<(String, Instant)>,
 }
 
 impl State {
@@ -471,6 +491,12 @@ impl State {
         self.relayout();
     }
 
+    /// Show `text` over the game for two seconds.
+    unsafe fn show_toast(&mut self, text: &str) {
+        self.toast = Some((text.to_string(), Instant::now() + std::time::Duration::from_secs(2)));
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+
     unsafe fn update_title(&self) {
         let mut t = if self.game_loaded { format!("{} - J2ME", self.title) } else { "J2ME - chưa mở game".to_string() };
         if self.vietnamese {
@@ -533,8 +559,20 @@ unsafe fn build_menu(s: &State) -> isize {
     item(file, MF_POPUP, recent as usize, "Mở &gần đây");
     item(file, MF_STRING | loaded, ID_RESTART, "&Khởi động lại game");
     item(file, MF_SEPARATOR, 0, "");
-    item(file, MF_STRING | loaded, ID_SAVE_STATE, "&Lưu trạng thái...");
-    item(file, MF_STRING | loaded, ID_LOAD_STATE, "&Tải trạng thái...");
+    item(file, MF_STRING | loaded, ID_SAVE_STATE, "&Lưu trạng thái");
+    let states = CreatePopupMenu();
+    let saved = if s.game_loaded { list_states(&s.game) } else { Vec::new() };
+    if saved.is_empty() {
+        item(states, MF_GRAYED, 0, "(chưa có bản lưu)");
+    }
+    for (i, path) in saved.iter().enumerate() {
+        let label = state_label(path);
+        let label = if i == 0 { format!("{label}   (mới nhất)") } else { label };
+        item(states, MF_STRING, ID_STATE_SLOT + i, &label);
+    }
+    item(states, MF_SEPARATOR, 0, "");
+    item(states, MF_STRING | loaded, ID_STATE_FOLDER, "Mở &thư mục lưu");
+    item(file, MF_POPUP | loaded, states as usize, "&Tải trạng thái");
     item(file, MF_SEPARATOR, 0, "");
     item(file, MF_STRING, ID_EXIT, "T&hoát");
     item(bar, MF_POPUP, file as usize, "&Tệp");
@@ -604,8 +642,21 @@ unsafe fn message(owner: HWND, text: &str, error: bool) {
     MessageBoxW(owner, wide(text).as_ptr(), wide("J2ME").as_ptr(), if error { 0x10 } else { 0x40 });
 }
 
+/// Folder of a game's save states: the game's name, readable, minus characters Windows forbids.
 fn states_dir(game: &str) -> PathBuf {
-    crate::settings::data_dir().join("states").join(j2me_host::store::encode_name(game))
+    let name: String = game
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    let name = name.trim_end_matches(['.', ' ']).to_string();
+    let base = crate::settings::data_dir().join("states");
+    let dir = base.join(if name.is_empty() { "game".to_string() } else { name });
+    // Earlier versions named the folder with escapes: move it once.
+    let old = base.join(j2me_host::store::encode_name(game));
+    if old != dir && old.is_dir() && !dir.exists() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    dir
 }
 
 unsafe fn on_command(h: HWND, id: usize) {
@@ -614,15 +665,15 @@ unsafe fn on_command(h: HWND, id: usize) {
     let action = match id {
         ID_OPEN => file_dialog(h, false, "Game J2ME (*.jar)|*.jar|Tất cả|*.*", "Mở file JAR", &last_dir, "jar", "").map(Action::Open),
         ID_RESTART => Some(Action::Restart),
-        ID_SAVE_STATE | ID_LOAD_STATE => {
+        ID_SAVE_STATE => Some(Action::SaveState),
+        ID_STATE_FOLDER => {
             let dir = states_dir(&game);
             let _ = std::fs::create_dir_all(&dir);
-            let save = id == ID_SAVE_STATE;
-            let stamp = chrono_like_stamp();
-            let name = if save { format!("{game} {stamp}.j2ms") } else { String::new() };
-            let title = if save { "Lưu trạng thái game" } else { "Tải trạng thái game" };
-            file_dialog(h, save, "Trạng thái game (*.j2ms)|*.j2ms", title, &dir.display().to_string(), "j2ms", &name)
-                .map(|p| if save { Action::SaveState(p) } else { Action::LoadState(p) })
+            ShellExecuteW(h, wide("open").as_ptr(), wide(&dir.display().to_string()).as_ptr(), null(), null(), 1);
+            None
+        }
+        _ if (ID_STATE_SLOT..ID_STATE_SLOT + MAX_STATES).contains(&id) => {
+            list_states(&game).get(id - ID_STATE_SLOT).cloned().map(Action::LoadState)
         }
         ID_EXIT => Some(Action::Exit),
         ID_KEYPAD => {
@@ -661,22 +712,47 @@ unsafe fn on_command(h: HWND, id: usize) {
     }
 }
 
-/// "2026-12-10 14.05.33" in local time is not available without a time zone library; a sortable
-/// UTC stamp is good enough for a default file name.
-fn chrono_like_stamp() -> String {
-    let secs = j2me_host::epoch_ms() / 1000;
-    let (days, rem) = (secs / 86_400, secs % 86_400);
-    // Civil date from days since 1970-01-01.
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + (m <= 2) as i64;
-    format!("{y:04}-{m:02}-{d:02} {:02}.{:02}.{:02}", rem / 3600, rem / 60 % 60, rem % 60)
+/// Local date and time as "2026-12-10_14-05-33" (sortable, valid in file names).
+fn local_stamp() -> String {
+    let mut t = SYSTEMTIME::default();
+    // SAFETY: plain FFI call filling a struct.
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:04}-{:02}-{:02}_{:02}-{:02}-{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
+/// Save states of `game`, newest first (by file time).
+fn list_states(game: &str) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(states_dir(game)) else { return Vec::new() };
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("j2ms")))
+        .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
+        .collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.0));
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
+/// "10/12/2026  14:05:33" from the date and time at the end of a state's file name
+/// ("2026-12-10_14-05-33.j2ms"; older versions wrote "<game> 2026-12-10 14.05.33.j2ms").
+fn state_label(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let tail: String = stem.chars().rev().take(19).collect::<Vec<_>>().into_iter().rev().collect();
+    let n: Vec<&str> = tail.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).collect();
+    match n[..] {
+        [y, mo, d, h, mi, se] if y.len() == 4 => format!("{d}/{mo}/{y}  {h}:{mi}:{se}"),
+        _ => stem.to_string(),
+    }
+}
+
+/// Where a new save state of `game` goes; the oldest ones beyond MAX_STATES are deleted.
+fn new_state_path(game: &str) -> Result<PathBuf, String> {
+    let dir = states_dir(game);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for old in list_states(game).into_iter().skip(MAX_STATES - 1) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(dir.join(format!("{}.j2ms", local_stamp())))
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -1002,6 +1078,22 @@ unsafe fn paint(s: &State, dc: HDC) {
         }
     }
     DeleteObject(black);
+    if let Some((text, _)) = &s.toast {
+        let t: Vec<u16> = text.encode_utf16().collect();
+        let old = SelectObject(dc, s.ui_font);
+        let mut m = RECT::default();
+        DrawTextW(dc, t.as_ptr(), t.len() as i32, &mut m, 0x400 | 0x20); // DT_CALCRECT | DT_SINGLELINE
+        let (tw, th) = (m.right - m.left, m.bottom - m.top);
+        let x = (area.right - tw) / 2;
+        let mut box_r = RECT { left: x - 14, top: area.top + 12, right: x + tw + 14, bottom: area.top + 12 + th + 12 };
+        let bg = CreateSolidBrush(rgb(0x20, 0x60, 0x30));
+        FillRect(dc, &box_r, bg);
+        DeleteObject(bg);
+        SetBkMode(dc, 1);
+        SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
+        DrawTextW(dc, t.as_ptr(), t.len() as i32, &mut box_r, 0x1 | 0x4 | 0x20);
+        SelectObject(dc, old);
+    }
     if !s.keypad {
         return;
     }
@@ -1151,6 +1243,7 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
             settings,
             game_loaded: false,
             game: String::new(),
+            toast: None,
         };
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("J2ME").as_ptr(), WS_STYLE, x, y, w, h, 0, 0, inst, null_mut());
         if hwnd == 0 {
@@ -1215,6 +1308,16 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                 DispatchMessageW(&msg);
             }
             let now = start.elapsed().as_millis() as u64;
+            let toast_left = with_state(|s| match &s.toast {
+                Some((_, until)) if Instant::now() >= *until => {
+                    s.toast = None;
+                    InvalidateRect(s.hwnd, null(), 0);
+                    None
+                }
+                Some((_, until)) => Some(until.saturating_duration_since(Instant::now()).as_millis() as u64 + 1),
+                None => None,
+            })
+            .flatten();
             let (inputs, pasted, actions) = with_state(|s| {
                 (std::mem::take(&mut s.inputs), std::mem::take(&mut s.pasted), std::mem::take(&mut s.actions))
             })
@@ -1238,10 +1341,15 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                         }
                     }
                     Action::Exit => Then::Exit,
-                    Action::SaveState(p) => {
+                    Action::SaveState => {
                         if let Some(sess) = session.as_mut() {
-                            if let Err(e) = (io.save)(sess, &p) {
-                                message(hwnd, &format!("Không lưu được trạng thái:\n{e}"), true);
+                            match new_state_path(&sess.game).and_then(|p| (io.save)(sess, &p).map(|_| p)) {
+                                Ok(p) => with_state(|s| {
+                                    s.show_toast(&format!("Đã lưu trạng thái  {}", state_label(&p)));
+                                    refresh_menu(s);
+                                })
+                                .unwrap_or(()),
+                                Err(e) => message(hwnd, &format!("Không lưu được trạng thái:\n{e}"), true),
                             }
                         }
                         continue;
@@ -1252,7 +1360,10 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                                 Ok(()) => {
                                     // The game's clock goes on from the saved time.
                                     start = Instant::now() - std::time::Duration::from_millis(sess.vm.now_ms());
-                                    with_state(|s| s.held_vks.clear());
+                                    with_state(|s| {
+                                        s.held_vks.clear();
+                                        s.show_toast(&format!("Đã tải trạng thái  {}", state_label(&p)));
+                                    });
                                 }
                                 Err(e) => message(hwnd, &format!("Không tải được trạng thái:\n{e}"), true),
                             }
@@ -1333,6 +1444,7 @@ pub fn run_app(initial: Option<PathBuf>, screen: Option<(u32, u32)>, scale: Opti
                 Some((d, _)) => wait_ms.min(d.saturating_sub(now)),
                 None => wait_ms,
             };
+            let wait_ms = wait_ms.min(toast_left.unwrap_or(u64::MAX));
             // Wake on window messages, socket or sound news, or the VM's next deadline.
             let mut handles = [sess.waker, 0];
             let mut n = if sess.waker != 0 { 1 } else { 0 };
