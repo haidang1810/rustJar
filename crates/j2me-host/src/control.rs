@@ -44,6 +44,8 @@ pub enum Cmd {
     Frame(u64),
     /// Paint at most N times per second (0: always).
     Render(u64),
+    /// Change the CPU limit (percent of one core, 0: none) of a running rustjar-server.
+    CpuLimit(f64),
     Pixel(i32, i32),
     SaveState(Option<String>),
     LoadState(Option<String>),
@@ -71,6 +73,7 @@ pub const HELP: &str = "commands:
   screencap                     the screen as PNG
   frame SEQ                     for streaming: 8-byte little-endian frame number + PNG, or
                                 nothing when the screen has not changed since frame SEQ
+  cpu PERCENT                   rustjar-server: change --cpu-limit at run time (0: none)
   render FPS                    paint at most FPS times per second (0: every frame); less
                                 CPU while nobody watches
   pixel X Y                     color of a pixel as RRGGBB
@@ -144,6 +147,13 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
         "type" | "text" => Cmd::Type(rest.to_string()),
         "screencap" | "screenshot" => Cmd::Screencap,
         "frame" => Cmd::Frame(rest.parse().map_err(|_| "frame SEQ (0 for the first)")?),
+        "cpu" | "cpulimit" => {
+            let pct: f64 = rest.trim_end_matches('%').trim().parse().map_err(|_| "cpu PERCENT (0: no limit)")?;
+            if !(0.0..=6400.0).contains(&pct) {
+                return Err("cpu: 0 .. 6400 (percent of one core)".into());
+            }
+            Cmd::CpuLimit(pct)
+        }
         "render" => Cmd::Render(rest.trim_end_matches("fps").trim().parse().map_err(|_| "render FPS (0: every frame)")?),
         "pixel" => xy().map(|(x, y)| Cmd::Pixel(x, y))?,
         "savestate" | "save" => Cmd::SaveState(opt(rest)),
@@ -257,7 +267,9 @@ pub fn execute_common(vm: &mut Vm, frame: Option<Frame>, cmd: &Cmd, data: &[u8])
         Cmd::Frame(since) => match frame {
             Some(f) if !f.argb.is_empty() && f.seq != *since => {
                 let mut out = f.seq.to_le_bytes().to_vec();
-                out.extend(crate::png::encode(f.argb, f.width, f.height));
+                // Streamed many times per second: fast compression (about 3x cheaper than the
+                // default level, frames about a third larger).
+                out.extend(crate::png::encode_level(f.argb, f.width, f.height, crate::png::FAST));
                 Reply::data(out)
             }
             _ => Reply::data(Vec::new()),
@@ -444,6 +456,8 @@ pub struct Hub {
     port: u16,
     token: String,
     kind: String,
+    /// A request taken by `wait`, handed out by the next `poll`.
+    early: Mutex<Vec<Request>>,
 }
 
 pub fn instances_dir() -> PathBuf {
@@ -482,7 +496,7 @@ impl Hub {
         })?;
         let dir = instances_dir();
         std::fs::create_dir_all(&dir)?;
-        let hub = Hub { rx, logs, info_path: dir.join(format!("{}.txt", std::process::id())), port, token, kind: kind.into() };
+        let hub = Hub { rx, logs, info_path: dir.join(format!("{}.txt", std::process::id())), port, token, kind: kind.into(), early: Mutex::new(Vec::new()) };
         hub.set_game("");
         Ok(hub)
     }
@@ -495,7 +509,19 @@ impl Hub {
 
     /// Commands that arrived since the last call.
     pub fn poll(&self) -> Vec<Request> {
-        self.rx.try_iter().collect()
+        let mut v: Vec<Request> = self.early.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
+        v.extend(self.rx.try_iter());
+        v
+    }
+
+    /// Sleep up to `d`, returning early when a command arrives (it is kept for `poll`). Lets
+    /// a headless run answer commands at once instead of after its next time slice.
+    pub fn wait(&self, d: Duration) {
+        if let Ok(req) = self.rx.recv_timeout(d) {
+            if let Ok(mut e) = self.early.lock() {
+                e.push(req);
+            }
+        }
     }
 
     /// A sink for the game's console output (`logcat`).
@@ -703,6 +729,9 @@ mod tests {
         assert_eq!(parse("speed 2x"), Ok(Cmd::Speed(2.0)));
         assert_eq!(parse("frame 0"), Ok(Cmd::Frame(0)));
         assert_eq!(parse("render 5"), Ok(Cmd::Render(5)));
+        assert_eq!(parse("cpu 50"), Ok(Cmd::CpuLimit(50.0)));
+        assert_eq!(parse("cpu 0"), Ok(Cmd::CpuLimit(0.0)));
+        assert!(parse("cpu -1").is_err() && parse("cpu x").is_err());
         assert!(parse("tap 10").is_err());
         assert!(parse("fly").is_err());
     }

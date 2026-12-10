@@ -38,6 +38,9 @@ Tọa độ là **pixel của màn hình game** (240x320 mặc định), không 
 | `screencap FILE.png` | Chụp màn hình game ra PNG (`-` để ghi ra stdout) |
 | `frame SEQ` | Cho việc truyền hình: nếu màn hình đã đổi kể từ khung số SEQ thì trả 8 byte số thứ tự khung mới (little-endian) + PNG; chưa đổi thì trả rỗng. Bắt đầu với `frame 0` |
 | `render FPS` | Vẽ tối đa FPS lần / giây (0: mọi khung). Không ai xem thì để thấp (ví dụ 5) cho đỡ CPU, có người xem thì `render 0` |
+| `cpu PHẦN_TRĂM` | Chỉ `rustjar-server`: đổi `--cpu-limit` khi đang chạy (0: không giới hạn). Ví dụ có người xem thì `cpu 40` (vẽ mọi khung + nén ảnh cần thêm CPU), không ai xem thì trả về `cpu 10`. Chạy lại trong tiến trình (`--keep-alive`) thì về giá trị lúc khởi động |
+
+Ở `rustjar-server`, lệnh được trả lời ngay khi tới (không chờ hết lượt chạy của game); `frame` nén PNG nhanh (mức 2) để phát 25–30 hình/giây.
 | `pixel X Y` | Màu điểm ảnh dạng `RRGGBB` (ví dụ `FF0000` là đỏ): bot dùng để "nhìn" màn hình |
 | `savestate [FILE]` | Lưu toàn bộ trạng thái (mặc định vào thư mục save state của game) |
 | `loadstate [FILE \| latest]` | Tải trạng thái (mặc định bản mới nhất) |

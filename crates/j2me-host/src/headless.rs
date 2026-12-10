@@ -139,6 +139,8 @@ pub fn run(
     let (mut busy, mut window) = (std::time::Duration::ZERO, std::time::Instant::now());
     let mut next_mem_check = std::time::Instant::now();
     let realtime = opts.realtime || live.is_some() || ctl.is_some();
+    // Changed at run time by the `cpu` command (e.g. more while someone watches).
+    let mut cpu_limit = opts.cpu_limit;
     let mut clock = control::Clock::new();
     // Frames per second, measured over the last second.
     let (mut fps, mut fps_at, mut fps_frames) = (0.0f64, std::time::Instant::now(), 0u64);
@@ -195,6 +197,12 @@ pub fn run(
                     Cmd::Speed(x) => {
                         clock.set_speed(x);
                         Reply::ok(format!("speed {x}"))
+                    }
+                    Cmd::CpuLimit(pct) => {
+                        cpu_limit = (pct > 0.0).then(|| (pct / 100.0).clamp(0.01, 64.0));
+                        busy = std::time::Duration::ZERO;
+                        window = std::time::Instant::now();
+                        Reply::ok(if pct > 0.0 { format!("cpu limit {pct}%") } else { "no cpu limit".to_string() })
                     }
                     Cmd::Quit => {
                         req.answer(Reply::ok("bye"));
@@ -254,7 +262,7 @@ pub fn run(
         }
         let t0 = std::time::Instant::now();
         let wake = vm.run_until(now, &mut host).map_err(|e| format!("vm error at {now} ms: {e}"))?;
-        if let (Some(limit), true) = (opts.cpu_limit, realtime) {
+        if let (Some(limit), true) = (cpu_limit, realtime) {
             busy += t0.elapsed();
             let span = window.elapsed();
             // Sleep off what was used above the share, then start a new window now and then.
@@ -294,7 +302,12 @@ pub fn run(
             // Sleep until the target, but poll often: sockets and commands arrive meanwhile.
             let cur = clock.now();
             if target > cur {
-                std::thread::sleep(std::time::Duration::from_millis(clock.real_ms(target - cur).min(10)));
+                let d = std::time::Duration::from_millis(clock.real_ms(target - cur).min(10));
+                // A command (a viewer asking for the next frame, an input) ends the wait early.
+                match ctl {
+                    Some(hub) => hub.wait(d),
+                    None => std::thread::sleep(d),
+                }
             }
             now = clock.now();
         } else {
