@@ -85,6 +85,131 @@ Khi không ai xem màn hình, thêm `--paint-fps 5` để giảm CPU. Có thể 
 ./rustjar-server analyze game.jar                      # liệt kê API mà game dùng nhưng giả lập chưa có
 ```
 
+## Tham khảo lệnh
+
+### `rustjar` (bản cửa sổ)
+
+```
+rustjar [tùy chọn] [game.jar]
+  --size WxH        kích thước màn hình (mặc định 240x320)
+  --scale N         phóng to cửa sổ xN
+  --midlet LỚP      chọn MIDlet (mặc định: MIDlet-1 trong manifest)
+
+rustjar --analyze game.jar [--missing]   liệt kê API game dùng mà giả lập chưa có
+```
+
+### `rustjar-server` (không cửa sổ)
+
+```
+rustjar-server run [tùy chọn] game.jar
+  --ctl             cho phép điều khiển bằng rustjar-ctl (chạy theo đồng hồ thật)
+  --saves THƯ_MỤC   lưu save game vào thư mục này (mặc định: trong bộ nhớ, MẤT khi tắt)
+  --stdin           nhận lệnh từ stdin: tap X Y, key MÃ, type CHỮ, shot FILE, save FILE, load FILE, quit
+  --realtime        theo đồng hồ thật (game online cần); --ctl và --stdin tự bật
+  --keep-alive      game lỗi hoặc tự thoát thì tự chạy lại, giữ save
+  --cpu-limit N     dùng tối đa N% một nhân CPU
+  --max-memory MB   RAM của tiến trình vượt MB thì dừng (có --keep-alive thì chạy lại)
+  --max-heap MB     dữ liệu sống của game vượt MB thì dừng
+  --paint-fps N     chỉ vẽ tối đa N lần / giây (tiết kiệm CPU khi không ai xem)
+  --draw none       bỏ phần tô pixel (ảnh chụp không cập nhật)
+  --size WxH        kích thước màn hình (mặc định 240x320)
+  --midlet LỚP      chọn MIDlet
+  --ms N            dừng sau N mili giây
+  --shot out.png    lưu màn hình cuối; --every N lưu thêm mỗi N ms
+  --tap x,y@ms  --key mã@ms  --type chữ@ms     thao tác hẹn giờ (lặp lại được)
+
+rustjar-server compat [--ms N] [--out THƯ_MỤC] [--jobs N] [--realtime] <jar hoặc thư mục>...
+rustjar-server analyze game.jar [--missing]
+```
+
+Treo lâu dài thì luôn dùng `--saves`, **mỗi tài khoản một thư mục riêng**.
+
+### `rustjar-ctl` (điều khiển giả lập đang chạy)
+
+```
+rustjar-ctl devices                 liệt kê giả lập đang chạy
+rustjar-ctl [-s THIẾT_BỊ] LỆNH ...  THIẾT_BỊ: số thứ tự, pid hoặc một phần tên game
+```
+
+Toạ độ tính theo pixel của màn hình game (240×320 mặc định), góc trên trái là `0 0`.
+
+| Lệnh | Tác dụng |
+|---|---|
+| `info` | Tên game, kích thước màn hình, thời gian game, tốc độ, FPS, heap, RAM, pid |
+| `tap X Y` | Chạm rồi nhả |
+| `down X Y` / `move X Y` / `up X Y` | Chạm giữ / kéo / nhả |
+| `swipe X1 Y1 X2 Y2 [MS]` | Vuốt trong MS mili giây (mặc định 300) |
+| `key PHÍM` / `keydown PHÍM` / `keyup PHÍM` | Bấm / giữ / nhả phím |
+| `longpress PHÍM MS` | Giữ phím MS mili giây |
+| `type CHỮ` | Gõ chữ vào ô nhập đang mở |
+| `screencap FILE.png` | Chụp màn hình (`-` để ghi ra stdout) |
+| `pixel X Y` | Màu điểm ảnh dạng `RRGGBB` |
+| `frame SEQ` | Lấy khung hình mới nếu màn hình đã đổi (dùng để phát hình) |
+| `render FPS` | Vẽ tối đa FPS lần / giây (0: mọi khung) |
+| `cpu PHẦN_TRĂM` | Đổi giới hạn CPU khi đang chạy (chỉ `rustjar-server`) |
+| `savestate [FILE]` / `loadstate [FILE \| latest]` | Lưu / tải toàn bộ trạng thái |
+| `rms list` / `rms pull TÊN FILE` / `rms push TÊN FILE` / `rms rm TÊN` | Đọc / ghi / xoá save game (RecordStore) |
+| `pause` / `resume` / `speed X` | Dừng / chạy tiếp / đổi tốc độ đồng hồ game (0.25–8) |
+| `logcat` | Theo dõi log của game (System.out / System.err) |
+| `open JAR` / `restart` | Mở game khác / khởi động lại (chỉ bản cửa sổ) |
+| `quit` | Đóng giả lập (game được báo để kịp lưu) |
+| `shell [FILE]` | Chạy kịch bản từ file hoặc stdin (xem dưới) |
+
+**Tên phím:**
+- `up` `down` `left` `right`
+- `fire` (hoặc `ok`)
+- `soft1` (phím mềm trái), `soft2` (phím mềm phải)
+- `clear`, `star` (`*`), `pound` (`#`), `0`..`9`
+- hoặc mã phím MIDP, ví dụ `-5`
+
+Lệnh sai thì in `error: …` và trả mã thoát 1.
+
+### Kịch bản `shell`
+
+`rustjar-ctl shell` chạy nhiều lệnh liên tiếp. Mỗi dòng là một lệnh trong bảng trên, cộng thêm:
+
+| Lệnh | Tác dụng |
+|---|---|
+| `wait MS` | Chờ MS mili giây (thời gian thật) |
+| `echo CHỮ` | In ra màn hình |
+| `# …` | Chú thích: cả dòng bắt đầu bằng `#`, hoặc cuối dòng sau ` # ` (có dấu cách hai bên, nên `key #` vẫn là bấm phím #). Dòng `type` / `echo` giữ nguyên chữ |
+
+Ví dụ `vao-game.txt`:
+
+```
+# Vào game từ màn hình đầu
+echo bắt đầu
+wait 8000
+tap 120 305        # nút Chơi
+wait 2500
+tap 90 225         # chọn nhân vật
+wait 3000
+screencap vao-game.png
+pixel 10 10
+```
+
+```sh
+rustjar-ctl -s haitac shell vao-game.txt
+```
+
+Khi không có tên file, `shell` đọc lệnh từ stdin và **mỗi lệnh trả đúng một dòng**: kết quả của lệnh, `OK` nếu lệnh không có gì để in (`tap`, `key`, `wait`…), hoặc `ERR …` khi lỗi. Nhờ vậy chương trình khác có thể chạy `rustjar-ctl shell` làm tiến trình con và trao đổi qua stdin / stdout, ví dụ trong Python:
+
+```python
+import subprocess
+ctl = subprocess.Popen(["rustjar-ctl", "-s", "haitac", "shell"],
+                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+def cmd(line):
+    ctl.stdin.write(line + "\n")
+    return ctl.stdout.readline().strip()
+
+cmd("tap 120 305")
+if cmd("pixel 10 10") == "FF0000":
+    cmd("key fire")
+```
+
+Cần nhanh hơn nữa thì nói chuyện trực tiếp với giả lập qua TCP. Xem [giao thức trong rustjar-ctl](docs/rustjar-ctl.md#giao-thức).
+
 ## Mức độ hỗ trợ
 
 | Nhóm | Hỗ trợ |
@@ -110,7 +235,6 @@ Khi không ai xem màn hình, thêm `--paint-fps 5` để giảm CPU. Có thể 
 | [rustjar-server](docs/rustjar-server.md) | Chạy game không cửa sổ, systemd, tiết kiệm CPU, test hàng loạt |
 | [rustjar-ctl](docs/rustjar-ctl.md) | Danh sách lệnh, file kịch bản, giao thức để viết bot |
 | [Phát triển](docs/phat-trien.md) | Kiến trúc, build, test, biến môi trường để gỡ lỗi |
-| [Báo cáo thiết kế](J2ME-Emulator-Rust-Bao-cao.md) | Mục tiêu, kiến trúc, lộ trình, số đo ban đầu |
 
 ## Build từ mã nguồn
 

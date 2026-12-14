@@ -59,8 +59,8 @@ fn text(b: Vec<u8>) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
-/// Run one command line; prints what it returns.
-fn run_line(c: &mut Client, line: &str) -> Result<(), String> {
+/// Run one command line; prints what it returns. True when it printed a line.
+fn run_line(c: &mut Client, line: &str) -> Result<bool, String> {
     let words: Vec<&str> = line.split_whitespace().collect();
     match words.as_slice() {
         ["screencap", file] => {
@@ -70,25 +70,25 @@ fn run_line(c: &mut Client, line: &str) -> Result<(), String> {
             } else {
                 std::fs::write(file, png).map_err(|e| format!("{file}: {e}"))?;
             }
-            Ok(())
+            Ok(false)
         }
         ["rms", "pull", name @ .., file] if !name.is_empty() => {
             let data = c.call(&format!("rms pull {}", name.join(" ")), None)?;
             std::fs::write(file, &data).map_err(|e| format!("{file}: {e}"))?;
             println!("{} bytes", data.len());
-            Ok(())
+            Ok(true)
         }
         ["rms", "push", name @ .., file] if !name.is_empty() => {
             let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
             println!("{}", text(c.call(&format!("rms push {}", name.join(" ")), Some(&data))?));
-            Ok(())
+            Ok(true)
         }
         _ => {
             let out = text(c.call(line, None)?);
             if !out.is_empty() {
                 println!("{}", out.trim_end());
             }
-            Ok(())
+            Ok(!out.is_empty())
         }
     }
 }
@@ -108,23 +108,47 @@ fn logcat(c: &mut Client) -> ! {
     }
 }
 
-fn shell(c: &mut Client, input: Box<dyn BufRead>) {
+/// `cmd   # note` -> `cmd`. A comment starts at a `#` with blanks on both sides, so `key #`
+/// still presses the pound key; `type` and `echo` keep their text as it is.
+fn strip_comment(line: &str) -> &str {
+    if line.starts_with("type ") || line.starts_with("echo ") {
+        return line;
+    }
+    let b = line.as_bytes();
+    for i in 1..b.len().saturating_sub(1) {
+        if b[i] == b'#' && b[i - 1].is_ascii_whitespace() && b[i + 1].is_ascii_whitespace() {
+            return line[..i].trim_end();
+        }
+    }
+    line
+}
+
+/// Commands from a script file, or from stdin for another program: then every command
+/// answers exactly one line (`OK` when it has nothing to say, `ERR ...` on failure) so the
+/// caller can read one line per command.
+fn shell(c: &mut Client, input: Box<dyn BufRead>, piped: bool) {
     for line in input.lines() {
         let Ok(line) = line else { break };
-        let line = line.trim();
+        let line = strip_comment(line.trim());
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some(ms) = line.strip_prefix("wait ") {
             std::thread::sleep(std::time::Duration::from_millis(ms.trim().parse().unwrap_or(0)));
+            if piped {
+                println!("OK");
+                let _ = std::io::stdout().flush();
+            }
             continue;
         }
         if let Some(t) = line.strip_prefix("echo ") {
             println!("{t}");
             continue;
         }
-        if let Err(e) = run_line(c, line) {
-            println!("ERR {e}");
+        match run_line(c, line) {
+            Ok(false) if piped => println!("OK"),
+            Ok(_) => {}
+            Err(e) => println!("ERR {e}"),
         }
         let _ = std::io::stdout().flush();
     }
@@ -160,11 +184,12 @@ fn main() {
     match args[0].as_str() {
         "logcat" => logcat(&mut c),
         "shell" => {
+            let piped = args.get(1).is_none();
             let input: Box<dyn BufRead> = match args.get(1) {
                 Some(f) => Box::new(std::io::BufReader::new(std::fs::File::open(Path::new(f)).unwrap_or_else(|e| fail(format!("{f}: {e}"))))),
                 None => Box::new(std::io::BufReader::new(std::io::stdin())),
             };
-            shell(&mut c, input);
+            shell(&mut c, input, piped);
         }
         _ => {
             let line = args.join(" ");
@@ -172,5 +197,21 @@ fn main() {
                 fail(e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_comment;
+
+    #[test]
+    fn comments() {
+        assert_eq!(strip_comment("tap 120 305        # nút Chơi"), "tap 120 305");
+        assert_eq!(strip_comment("key #"), "key #");
+        assert_eq!(strip_comment("key # pound"), "key");
+        assert_eq!(strip_comment("key pound # bấm #"), "key pound");
+        assert_eq!(strip_comment("type a # b"), "type a # b");
+        assert_eq!(strip_comment("echo xin # chào"), "echo xin # chào");
+        assert_eq!(strip_comment("info"), "info");
     }
 }

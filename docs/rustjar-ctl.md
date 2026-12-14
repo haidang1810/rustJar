@@ -65,7 +65,7 @@ Lệnh sai thì in `error: …` và trả mã thoát 1.
 Mỗi dòng một lệnh như trên, thêm:
 - `wait MS`: chờ MS mili giây (thời gian thật),
 - `echo CHỮ`: in ra,
-- dòng bắt đầu bằng `#` là chú thích.
+- chú thích: dòng bắt đầu bằng `#`, hoặc phần cuối dòng sau ` # ` (có dấu cách hai bên, nên `key #` vẫn là bấm phím #; dòng `type` / `echo` giữ nguyên chữ).
 
 Ví dụ `vao-game.txt`:
 
@@ -85,7 +85,7 @@ pixel 10 10
 rustjar-ctl -s haitac shell vao-game.txt
 ```
 
-Không có tên file thì `shell` đọc lệnh từ stdin, in mỗi kết quả ra một dòng (lỗi in `ERR …`): chương trình khác có thể mở `rustjar-ctl shell` làm tiến trình con và trao đổi qua stdin / stdout.
+Không có tên file thì `shell` đọc lệnh từ stdin và mỗi lệnh trả đúng một dòng: kết quả, `OK` nếu lệnh không có gì để in (`tap`, `key`, `wait`…), hoặc `ERR …` khi lỗi. Chương trình khác có thể mở `rustjar-ctl shell` làm tiến trình con, gửi một dòng rồi đọc một dòng.
 
 ## Viết bot bằng ngôn ngữ khác
 
