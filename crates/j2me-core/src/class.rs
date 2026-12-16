@@ -125,6 +125,9 @@ pub struct Class {
     pub slot_kinds: Rc<[FKind]>,
     /// Instance words that hold references (for the GC).
     pub ref_slots: Box<[u16]>,
+    /// For java.lang.ref.Reference and its subclasses: the `referent` word. It is left out of
+    /// `ref_slots` and cleared by the GC when nothing else keeps the referent alive.
+    pub weak_slot: Option<u16>,
     pub statics: Vec<Value>,
     pub vtable: Vec<MethodId>,
     pub vtable_map: crate::FxMap<SelectorId, u16>,
@@ -398,6 +401,7 @@ impl Vm {
         if def.alloc != AllocKind::Fields {
             alloc = def.alloc;
         }
+        let mut weak_slot = super_class.and_then(|s| self.class(s).weak_slot);
         let mut fields = Vec::with_capacity(def.fields.len());
         let mut statics = Vec::new();
         let mut const_inits = Vec::new();
@@ -417,6 +421,9 @@ impl Vm {
                 if k.words() == 2 {
                     template.push(FKind::Hi);
                 }
+            }
+            if flags & ACC_STATIC == 0 && &*def.name == "java/lang/ref/Reference" && &*name == "referent" {
+                weak_slot = Some(slot);
             }
             fields.push(Field { name, desc, flags, slot });
         }
@@ -462,7 +469,13 @@ impl Vm {
             methods,
             fields,
             n_instance_slots: n_slots,
-            ref_slots: template.iter().enumerate().filter(|(_, k)| **k == FKind::Ref).map(|(i, _)| i as u16).collect(),
+            ref_slots: template
+                .iter()
+                .enumerate()
+                .filter(|&(i, k)| *k == FKind::Ref && weak_slot != Some(i as u16))
+                .map(|(i, _)| i as u16)
+                .collect(),
+            weak_slot,
             slot_kinds: template.into(),
             statics,
             vtable,
@@ -521,6 +534,7 @@ impl Vm {
             n_instance_slots: 0,
             slot_kinds: Rc::from(Vec::new()),
             ref_slots: Box::new([]),
+            weak_slot: None,
             statics: Vec::new(),
             vtable: oc.vtable.clone(),
             vtable_map: oc.vtable_map.clone(),

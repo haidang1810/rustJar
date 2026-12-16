@@ -127,9 +127,16 @@ fn gc_keeps_heap_small() {
 }
 
 #[test]
+fn weak_references_are_cleared_by_gc() {
+    let config = VmConfig { gc_min_bytes: 64 << 10, slice_insns: 5_000, ..VmConfig::default() };
+    let (_, out) = run_vm("WeakRefs", config);
+    assert_matches_jvm("WeakRefs", &out);
+}
+
+#[test]
 fn all_programs_survive_constant_gc() {
     // Collect after every few KB so the GC runs at many different points of each program.
-    for main in ["Basics", "Threads", "Library", "GcStress", "Fields"] {
+    for main in ["Basics", "Threads", "Library", "GcStress", "Fields", "WeakRefs"] {
         // Also drop all decoded code not on a stack after every slice, so methods are re-read from
         // their class files over and over.
         let config = VmConfig {

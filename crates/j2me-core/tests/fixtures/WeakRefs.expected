@@ -1,0 +1,5 @@
+before: true true
+weak-only cleared: true
+held survives: true
+subclass fields: strong t
+after clear: null

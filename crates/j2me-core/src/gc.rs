@@ -4,8 +4,12 @@
 //! `Vm::threads` and no native code holds object ids on the Rust stack. Roots: thread stacks and
 //! their pending/blocking objects, class statics, Class objects, resolved string literals and
 //! the intern table.
+//!
+//! Weak references: the `referent` word of a java.lang.ref.Reference is not traced; after
+//! marking, a referent that nothing else reached is cleared before the sweep.
 
 use crate::class::Resolved;
+use crate::heap::ObjKind;
 use crate::sched::TState;
 use crate::value::{ObjId, Value};
 use crate::Vm;
@@ -54,6 +58,7 @@ impl Vm {
         }
         stack.extend(self.interned.values().copied());
 
+        let mut weak: Vec<(ObjId, u16)> = Vec::new();
         while let Some(o) = stack.pop() {
             let i = o.index();
             let (w, b) = (i / 64, 1u64 << (i % 64));
@@ -62,7 +67,20 @@ impl Vm {
             }
             marks[w] |= b;
             let classes = &self.classes;
+            if let Some(s) = classes[self.heap.get(o).class.0 as usize].weak_slot {
+                weak.push((o, s));
+            }
             self.heap.children(o, &mut stack, |c| &classes[c.0 as usize].ref_slots);
+        }
+        for (o, s) in weak {
+            if let ObjKind::Fields(f) = &mut self.heap.get_mut(o).kind {
+                if let Some(w) = f.get_mut(s as usize) {
+                    let i = (*w as usize).wrapping_sub(1);
+                    if *w != 0 && marks[i / 64] & (1u64 << (i % 64)) == 0 {
+                        *w = 0;
+                    }
+                }
+            }
         }
 
         self.heap.sweep(&marks);
