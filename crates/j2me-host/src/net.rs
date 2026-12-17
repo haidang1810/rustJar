@@ -65,7 +65,8 @@ pub struct Net {
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Limit on unread received data, against a server flooding a stuck game.
+/// Unread received data held for the game; past it the socket is not read until the game
+/// catches up (TCP then slows the server down).
 const MAX_INPUT: usize = 16 << 20;
 
 impl Net {
@@ -198,16 +199,21 @@ fn reader(host: String, port: u16, shared: Arc<Mutex<Shared>>, waker: Waker, ver
         match stream.read(&mut buf) {
             Ok(0) => return set(NetStatus::Closed),
             Ok(n) => {
-                let Ok(mut s) = shared.lock() else { return };
-                if s.status != NetStatus::Open {
-                    return; // closed by the game
-                }
-                if s.input.len() + n > MAX_INPUT {
+                // A full buffer means the game reads slower than the server sends (a big
+                // download under a CPU limit): stop reading until it catches up, and TCP makes
+                // the server wait. Dropping the connection here broke such downloads.
+                loop {
+                    let Ok(mut s) = shared.lock() else { return };
+                    if s.status != NetStatus::Open {
+                        return; // closed by the game
+                    }
+                    if s.input.is_empty() || s.input.len() + n <= MAX_INPUT {
+                        s.input.extend(&buf[..n]);
+                        break;
+                    }
                     drop(s);
-                    return set(NetStatus::Error);
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                s.input.extend(&buf[..n]);
-                drop(s);
                 if netlog() {
                     eprintln!("[netlog {}] recv {n} bytes", stamp());
                 }
