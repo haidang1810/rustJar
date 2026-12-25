@@ -147,6 +147,9 @@ Toạ độ tính theo pixel của màn hình game (240×320 mặc định), gó
 | `frame SEQ` | Lấy khung hình mới nếu màn hình đã đổi (dùng để phát hình) |
 | `render FPS` | Vẽ tối đa FPS lần / giây (0: mọi khung) |
 | `cpu PHẦN_TRĂM` | Đổi giới hạn CPU khi đang chạy (chỉ `rustjar-server`) |
+| `peek LỚP[.TRƯỜNG\|[i]]...` / `poke ĐƯỜNG_DẪN GIÁ_TRỊ` | Đọc / ghi biến của game |
+| `classes [CHỮ]` | Các lớp game đã nạp (có chứa CHỮ) |
+| `call LỚP.HÀM[(DESC)] [THAM_SỐ...]` / `spawn ...` | Chạy một hàm của game ngay / trên luồng Java mới |
 | `savestate [FILE]` / `loadstate [FILE \| latest]` | Lưu / tải toàn bộ trạng thái |
 | `rms list` / `rms pull TÊN FILE` / `rms push TÊN FILE` / `rms rm TÊN` | Đọc / ghi / xoá save game (RecordStore) |
 | `pause` / `resume` / `speed X` | Dừng / chạy tiếp / đổi tốc độ đồng hồ game (0.25–8) |

@@ -4,7 +4,7 @@ members = ["crates/j2me-core", "crates/j2me-host", "crates/j2me-desktop", "crate
 
 [workspace.package]
 edition = "2021"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 
 [profile.release]

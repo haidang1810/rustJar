@@ -88,7 +88,7 @@ pub const HELP: &str = "commands:
                                 object its fields (name:desc picks one of same-named fields)
   classes [TEXT]                the game's loaded classes (containing TEXT)
   call CLASS.METHOD[(DESC)] [ARGS...]   run a game method now and show its result; ARGS are
-                                numbers, true/false, null, 'text' or @PATH (an object, as
+                                numbers, true/false, null, \"text\", 'c' or @PATH (as
                                 for peek; an instance method takes its object first)
   spawn CLASS.METHOD[(DESC)] [ARGS...]  the same on a new Java thread, for methods that wait
   poke PATH VALUE               set a game variable (VALUE as for call's ARGS)

@@ -39,9 +39,12 @@ Tọa độ là **pixel của màn hình game** (240x320 mặc định), không 
 | `frame SEQ` | Cho việc truyền hình: nếu màn hình đã đổi kể từ khung số SEQ thì trả 8 byte số thứ tự khung mới (little-endian) + PNG; chưa đổi thì trả rỗng. Bắt đầu với `frame 0` |
 | `render FPS` | Vẽ tối đa FPS lần / giây (0: mọi khung). Không ai xem thì để thấp (ví dụ 5) cho đỡ CPU, có người xem thì `render 0` |
 | `cpu PHẦN_TRĂM` | Chỉ `rustjar-server`: đổi `--cpu-limit` khi đang chạy (0: không giới hạn). Ví dụ có người xem thì `cpu 40` (vẽ mọi khung + nén ảnh cần thêm CPU), không ai xem thì trả về `cpu 10`. Chạy lại trong tiến trình (`--keep-alive`) thì về giá trị lúc khởi động |
-
-Ở `rustjar-server`, lệnh được trả lời ngay khi tới (không chờ hết lượt chạy của game); `frame` nén PNG nhanh (mức 2) để phát 25–30 hình/giây.
 | `pixel X Y` | Màu điểm ảnh dạng `RRGGBB` (ví dụ `FF0000` là đỏ): bot dùng để "nhìn" màn hình |
+| `peek LỚP[.TRƯỜNG\|[i]]...` | Đọc biến của game, ví dụ `peek a.b.Game.player.hp` hay `peek Game.items[3]`. Chỉ một lớp: liệt kê các trường static; một object: liệt kê các trường của nó. Game bị làm rối có nhiều trường trùng tên thì chọn bằng `tên:desc` (`count:I`). Không chạy code của game nên không làm thay đổi game |
+| `classes [CHỮ]` | Tên các lớp game đã nạp (có chứa CHỮ) |
+| `call LỚP.HÀM[(DESC)] [THAM_SỐ...]` | Chạy một hàm của game ngay và trả về kết quả. Bỏ được `(DESC)` khi lớp chỉ có một hàm tên đó. Tham số: số, `true`/`false`, `null`, `"chữ"` (String mới), `'c'` (ký tự) hoặc `@ĐƯỜNG_DẪN` (giá trị đọc như `peek`); hàm không static thì object đứng đầu, dạng `@ĐƯỜNG_DẪN` |
+| `spawn LỚP.HÀM[(DESC)] [THAM_SỐ...]` | Như `call` nhưng chạy trên một luồng Java mới, dùng cho hàm phải chờ (khoá, sleep, mạng) |
+| `poke ĐƯỜNG_DẪN GIÁ_TRỊ` | Ghi biến của game (GIÁ_TRỊ như tham số của `call`) |
 | `savestate [FILE]` | Lưu toàn bộ trạng thái (mặc định vào thư mục save state của game) |
 | `loadstate [FILE \| latest]` | Tải trạng thái (mặc định bản mới nhất) |
 | `rms list` | Tên các save trong game (RecordStore) |
@@ -55,6 +58,8 @@ Tọa độ là **pixel của màn hình game** (240x320 mặc định), không 
 | `restart` | Khởi động lại game (chỉ bản cửa sổ) |
 | `quit` | Đóng giả lập (game được báo `destroyApp` để kịp lưu) |
 | `shell [FILE]` | Chạy nhiều lệnh từ file hoặc stdin (xem dưới) |
+
+Ở `rustjar-server`, lệnh được trả lời ngay khi tới (không chờ hết lượt chạy của game); `frame` nén PNG nhanh (mức 2) để phát 25–30 hình/giây.
 
 **Tên phím**: `up` `down` `left` `right`, `fire` (hoặc `ok`), `soft1` (phím mềm trái), `soft2` (phím mềm phải), `clear`, `star` (hoặc `*`), `pound` (hoặc `#`), `0`..`9`, hoặc mã phím MIDP (ví dụ `-5`).
 
