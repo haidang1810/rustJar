@@ -47,6 +47,13 @@ pub enum Cmd {
     /// Change the CPU limit (percent of one core, 0: none) of a running rustjar-server.
     CpuLimit(f64),
     Pixel(i32, i32),
+    /// Read a game variable: `Class.field[.field|[i]]...` (see `Vm::peek`).
+    Peek(String),
+    Call(String),
+    Spawn(String),
+    Poke(String),
+    /// Names of the game's loaded classes containing the text.
+    Classes(String),
     SaveState(Option<String>),
     LoadState(Option<String>),
     RmsList,
@@ -77,6 +84,14 @@ pub const HELP: &str = "commands:
   render FPS                    paint at most FPS times per second (0: every frame); less
                                 CPU while nobody watches
   pixel X Y                     color of a pixel as RRGGBB
+  peek CLASS[.FIELD|[i]]...     read a game variable: a class lists its static fields, an
+                                object its fields (name:desc picks one of same-named fields)
+  classes [TEXT]                the game's loaded classes (containing TEXT)
+  call CLASS.METHOD[(DESC)] [ARGS...]   run a game method now and show its result; ARGS are
+                                numbers, true/false, null, 'text' or @PATH (an object, as
+                                for peek; an instance method takes its object first)
+  spawn CLASS.METHOD[(DESC)] [ARGS...]  the same on a new Java thread, for methods that wait
+  poke PATH VALUE               set a game variable (VALUE as for call's ARGS)
   savestate [FILE]              save the whole game state (default: the game's state folder)
   loadstate [FILE|latest]       load a state (default: the newest one)
   rms list | rms pull NAME | rms push NAME | rms rm NAME   the game's record stores (saves)
@@ -156,6 +171,11 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
         }
         "render" => Cmd::Render(rest.trim_end_matches("fps").trim().parse().map_err(|_| "render FPS (0: every frame)")?),
         "pixel" => xy().map(|(x, y)| Cmd::Pixel(x, y))?,
+        "peek" | "get" => Cmd::Peek(rest.to_string()),
+        "classes" => Cmd::Classes(rest.to_string()),
+        "call" => Cmd::Call(rest.to_string()),
+        "spawn" => Cmd::Spawn(rest.to_string()),
+        "poke" | "set" => Cmd::Poke(rest.to_string()),
         "savestate" | "save" => Cmd::SaveState(opt(rest)),
         "loadstate" | "load" => Cmd::LoadState(opt(rest).filter(|r| r != "latest")),
         "rms" => {
@@ -285,6 +305,14 @@ pub fn execute_common(vm: &mut Vm, frame: Option<Frame>, cmd: &Cmd, data: &[u8])
             Some(_) => Reply::err("outside the screen"),
             None => Reply::err("nothing on the screen yet"),
         },
+        Cmd::Peek(path) => Reply::from(vm.peek(path)),
+        Cmd::Classes(filter) => Reply::ok(vm.loaded_classes(filter)),
+        Cmd::Call(spec) => Reply::from(vm.call(spec)),
+        Cmd::Spawn(spec) => Reply::from(vm.spawn(spec)),
+        Cmd::Poke(args) => Reply::from(match args.trim().split_once(char::is_whitespace) {
+            Some((path, value)) => vm.poke(path, value.trim()),
+            None => Err("poke PATH VALUE".to_string()),
+        }),
         Cmd::RmsList => Reply::ok(vm.rms_names().join("\n")),
         Cmd::RmsPull(n) => match vm.rms_read(n) {
             Some(d) => Reply::data(d),

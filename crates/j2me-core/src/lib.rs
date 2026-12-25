@@ -12,6 +12,8 @@ mod classfile;
 mod decode;
 mod gc;
 mod heap;
+mod call;
+mod inspect;
 mod interp;
 mod jar;
 mod natives;
