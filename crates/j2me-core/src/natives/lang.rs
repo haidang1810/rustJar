@@ -154,9 +154,12 @@ fn class_get_name(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     Ok(Some(Value::Ref(Some(vm.new_string(&name)))))
 }
 
-fn class_to_string(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+fn class_to_string(vm: &mut Vm, _thread: &mut Thread, a: &[Value]) -> R {
     let c = class_of(vm, a[0])?;
     let cl = vm.class(c);
+    if primitive_desc(&cl.name).is_some() {
+        return class_get_name(vm, _thread, a);
+    }
     let kind = if cl.is_interface() { "interface " } else { "class " };
     let s = format!("{kind}{}", cl.name.replace('/', "."));
     Ok(Some(Value::Ref(Some(vm.new_string(&s)))))
@@ -164,6 +167,9 @@ fn class_to_string(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
 
 fn class_for_name(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
     let name = vm.rust_string(a[0].as_ref()?)?;
+    if primitive_desc(&name).is_some() {
+        return Err(vm.throw("java/lang/ClassNotFoundException", Some(&name)));
+    }
     let c = match vm.load_class(&name.replace('.', "/")) {
         Ok(c) => c,
         Err(_) => return Err(vm.throw("java/lang/ClassNotFoundException", Some(&name))),
@@ -476,6 +482,10 @@ math_fns! {
     min_j(x: as_long, y: as_long) -> Long x.min(y);
     min_f(x: as_float, y: as_float) -> Float if x.is_nan() || y.is_nan() { f32::NAN } else { x.min(y) };
     min_d(x: as_double, y: as_double) -> Double if x.is_nan() || y.is_nan() { f64::NAN } else { x.min(y) };
+    pow_d(x: as_double, y: as_double) -> Double x.powf(y);
+    atan2_d(y: as_double, x: as_double) -> Double y.atan2(x);
+    bit_count(x: as_int) -> Int x.count_ones() as i32;
+    signum_i(x: as_int) -> Int x.signum();
     sqrt_d(x: as_double) -> Double x.sqrt();
     sin_d(x: as_double) -> Double x.sin();
     cos_d(x: as_double) -> Double x.cos();
@@ -505,6 +515,8 @@ static MATH: NClass = NClass {
         NMethod("min", "(JJ)J", PS, Some(min_j)),
         NMethod("min", "(FF)F", PS, Some(min_f)),
         NMethod("min", "(DD)D", PS, Some(min_d)),
+        NMethod("pow", "(DD)D", PS, Some(pow_d)),
+        NMethod("atan2", "(DD)D", PS, Some(atan2_d)),
         NMethod("sqrt", "(D)D", PS, Some(sqrt_d)),
         NMethod("round", "(D)J", PS, Some(round_d)),
         NMethod("round", "(F)I", PS, Some(round_f)),
@@ -523,12 +535,20 @@ static MATH: NClass = NClass {
 
 static INTEGER: NClass = NClass {
     name: "java/lang/Integer",
-    sup: Some("java/lang/Object"),
+    sup: Some("java/lang/Number"),
     ifaces: &[],
     flags: ACC_PUBLIC | ACC_FINAL,
-    fields: &[("value", "I", ACC_FINAL)],
+    fields: &[("value", "I", ACC_FINAL), ("TYPE", "Ljava/lang/Class;", PS | ACC_FINAL)],
     methods: &[
+        NMethod("<clinit>", "()V", ACC_STATIC, Some(integer_clinit)),
         NMethod("<init>", "(I)V", P, Some(integer_init)),
+        NMethod("bitCount", "(I)I", PS, Some(bit_count)),
+        NMethod("signum", "(I)I", PS, Some(signum_i)),
+        NMethod("byteValue", "()B", P, Some(integer_byte)),
+        NMethod("shortValue", "()S", P, Some(integer_short)),
+        NMethod("longValue", "()J", P, Some(integer_long)),
+        NMethod("floatValue", "()F", P, Some(integer_float)),
+        NMethod("doubleValue", "()D", P, Some(integer_double)),
         NMethod("intValue", "()I", P, Some(integer_value)),
         NMethod("hashCode", "()I", P, Some(integer_value)),
         NMethod("equals", "(Ljava/lang/Object;)Z", P, Some(integer_equals)),
@@ -546,6 +566,21 @@ static INTEGER: NClass = NClass {
     alloc: AllocKind::Fields,
 };
 
+fn integer_byte(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    Ok(Some(Value::Int(integer_field(vm, a[0])? as i8 as i32)))
+}
+fn integer_short(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    Ok(Some(Value::Int(integer_field(vm, a[0])? as i16 as i32)))
+}
+fn integer_long(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    Ok(Some(Value::Long(integer_field(vm, a[0])? as i64)))
+}
+fn integer_float(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    Ok(Some(Value::Float(integer_field(vm, a[0])? as f32)))
+}
+fn integer_double(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    Ok(Some(Value::Double(integer_field(vm, a[0])? as f64)))
+}
 fn integer_field(vm: &Vm, v: Value) -> JResult<i32> {
     let o = v.as_ref()?.expect("this");
     match &vm.heap.get(o).kind {
@@ -668,10 +703,12 @@ static THROWABLE: NClass = NClass {
     ifaces: &[],
     flags: ACC_PUBLIC,
     // `message` must stay slot 0: Vm::new_throwable relies on it.
-    fields: &[("message", "Ljava/lang/String;", 0)],
+    fields: &[("message", "Ljava/lang/String;", 0), ("cause", "Ljava/lang/Throwable;", 0)],
     methods: &[
         NMethod("<init>", "()V", P, Some(nop)),
         NMethod("<init>", "(Ljava/lang/String;)V", P, Some(throwable_init_msg)),
+        NMethod("getCause", "()Ljava/lang/Throwable;", P, Some(throwable_cause)),
+        NMethod("initCause", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;", P, Some(throwable_init_cause)),
         NMethod("getMessage", "()Ljava/lang/String;", P, Some(throwable_get_message)),
         NMethod("toString", "()Ljava/lang/String;", P, Some(throwable_to_string)),
         NMethod("printStackTrace", "()V", P, Some(throwable_print_stack_trace)),
@@ -700,6 +737,22 @@ fn throwable_init_msg(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let o = a[0].as_ref()?.expect("this");
     vm.set_field(o, 0, a[1]);
     Ok(None)
+}
+
+fn throwable_cause(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    Ok(Some(vm.get_field(a[0].as_ref()?.expect("this"), 1)))
+}
+
+fn throwable_init_cause(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    let o = a[0].as_ref()?.expect("this");
+    if a[1].as_ref()? == Some(o) {
+        return Err(vm.throw("java/lang/IllegalArgumentException", None));
+    }
+    if vm.get_field(o, 1).as_ref()?.is_some() {
+        return Err(vm.throw("java/lang/IllegalStateException", None));
+    }
+    vm.set_field(o, 1, a[1]);
+    Ok(Some(a[0]))
 }
 
 fn throwable_get_message(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
@@ -806,10 +859,44 @@ fn system_nano_time(vm: &mut Vm, _: &mut Thread, _: &[Value]) -> R {
 
 // ---- minimal reflection: public methods and fields by name ----
 
+pub(super) fn primitive_desc(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "boolean" => "Z",
+        "byte" => "B",
+        "char" => "C",
+        "double" => "D",
+        "float" => "F",
+        "int" => "I",
+        "long" => "J",
+        "short" => "S",
+        "void" => "V",
+        _ => return None,
+    })
+}
+
+pub(super) fn primitive_type(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    let name = vm.rust_string(a[0].as_ref()?)?;
+    if primitive_desc(&name).is_none() {
+        return Err(vm.throw("java/lang/IllegalArgumentException", None));
+    }
+    let c = vm.load_class(&name)?;
+    Ok(Some(Value::Ref(Some(vm.class_object(c)))))
+}
+
+fn integer_clinit(vm: &mut Vm, _: &mut Thread, _: &[Value]) -> R {
+    let c = vm.load_class("int")?;
+    let obj = vm.class_object(c);
+    let integer = vm.load_class("java/lang/Integer")?;
+    vm.class_mut(integer).statics[0] = Value::Ref(Some(obj));
+    Ok(None)
+}
+
 /// Descriptor of a class object as a parameter type.
 fn class_desc(vm: &Vm, c: crate::class::ClassId) -> String {
     let n = &vm.class(c).name;
-    if n.starts_with('[') {
+    if let Some(desc) = primitive_desc(n) {
+        desc.to_string()
+    } else if n.starts_with('[') {
         n.to_string()
     } else {
         format!("L{n};")
@@ -979,4 +1066,57 @@ pub(super) fn field_get(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
     };
     let kind = desc.as_bytes().first().copied().unwrap_or(b'L');
     Ok(Some(box_value(vm, t, v, kind)?))
+}
+
+pub(super) fn field_set(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
+    let c = crate::class::ClassId(a[0].as_int()? as u32);
+    let slot = a[1].as_int()? as usize;
+    let is_static = a[2].as_int()? != 0;
+    let field = vm.classes.get(c.0 as usize).and_then(|cl| {
+        cl.fields.iter().find(|f| {
+            f.slot as usize == slot && (f.flags & ACC_STATIC != 0) == is_static
+                && f.flags & (ACC_FINAL | ACC_PUBLIC) == ACC_PUBLIC
+        })
+    });
+    let Some(f) = field else { return Err(vm.throw("java/lang/IllegalAccessException", None)) };
+    let desc = f.desc.to_string();
+    let kind = desc.as_bytes()[0];
+    let value = a[4].as_ref()?;
+    if kind == b'L' || kind == b'[' {
+        if let Some(o) = value {
+            let name = if kind == b'L' { &desc[1..desc.len() - 1] } else { &desc };
+            let target = vm.load_class(name)?;
+            if !vm.is_assignable(vm.heap.get(o).class, target) {
+                return Err(vm.throw("java/lang/IllegalArgumentException", None));
+            }
+        }
+    } else {
+        let Some(o) = value else { return Err(vm.throw("java/lang/IllegalArgumentException", None)) };
+        let allowed = match &*vm.class(vm.heap.get(o).class).name {
+            "java/lang/Boolean" => "Z",
+            "java/lang/Byte" => "BSIJFD",
+            "java/lang/Short" => "SIJFD",
+            "java/lang/Character" => "CIJFD",
+            "java/lang/Integer" => "IJFD",
+            "java/lang/Long" => "JFD",
+            "java/lang/Float" => "FD",
+            "java/lang/Double" => "D",
+            _ => "",
+        };
+        if !allowed.as_bytes().contains(&kind) {
+            return Err(vm.throw("java/lang/IllegalArgumentException", None));
+        }
+    }
+    let v = unbox_value(vm, a[4], kind)?;
+    if is_static {
+        vm.init_class_nested(t, c)?;
+        vm.class_mut(c).statics[slot] = v;
+    } else {
+        let Some(o) = a[3].as_ref()? else { return Err(vm.npe()) };
+        if !vm.is_assignable(vm.heap.get(o).class, c) {
+            return Err(vm.throw("java/lang/IllegalArgumentException", None));
+        }
+        vm.set_field(o, slot, v);
+    }
+    Ok(None)
 }

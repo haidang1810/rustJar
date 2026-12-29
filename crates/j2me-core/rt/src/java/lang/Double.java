@@ -1,6 +1,9 @@
 package java.lang;
 
-public final class Double {
+public final class Double extends Number {
+    public static final Class TYPE = Primitive.type("double");
+    public static Double valueOf(double v) { return new Double(v); }
+
     public static final double POSITIVE_INFINITY = 1.0 / 0.0;
     public static final double NEGATIVE_INFINITY = -1.0 / 0.0;
     public static final double NaN = 0.0d / 0.0;

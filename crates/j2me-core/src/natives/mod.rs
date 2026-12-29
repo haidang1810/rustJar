@@ -54,6 +54,20 @@ pub(crate) fn native_class(name: &str) -> Option<ClassDef> {
         def.methods.extend(extra);
         return Some(def);
     }
+    if lang::primitive_desc(name).is_some() {
+        return Some(ClassDef {
+            name: name.into(),
+            flags: ACC_PUBLIC | crate::classfile::ACC_ABSTRACT | crate::classfile::ACC_FINAL,
+            super_name: None,
+            interfaces: Vec::new(),
+            constants: Vec::new(),
+            strings: "".into(),
+            ref_slots: 0,
+            fields: Vec::new(),
+            methods: Vec::new(),
+            alloc: AllocKind::Fields,
+        });
+    }
     let nc = all_classes().find(|c| c.name == name)?;
     Some(ClassDef {
         name: nc.name.into(),

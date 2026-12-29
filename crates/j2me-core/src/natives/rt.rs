@@ -11,8 +11,11 @@ type R = JResult<Option<Value>>;
 pub(crate) static NATIVES: &[(&str, &str, &str, NativeFn)] = &[
     ("java/io/DataInputStream", "decodeUTF0", "([BII)Ljava/lang/String;", decode_utf),
     ("java/lang/reflect/Method", "invoke0", "(IILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", super::lang::method_invoke),
+    ("java/lang/reflect/Field", "set0", "(IIZLjava/lang/Object;Ljava/lang/Object;)V", super::lang::field_set),
     ("java/lang/reflect/Field", "get0", "(IIZLjava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;", super::lang::field_get),
     ("java/io/DataOutputStream", "encodeUTF0", "(Ljava/lang/String;)[B", encode_utf),
+    ("java/util/Arrays", "newLike", "([Ljava/lang/Object;I)[Ljava/lang/Object;", new_like),
+    ("java/lang/Primitive", "type", "(Ljava/lang/String;)Ljava/lang/Class;", super::lang::primitive_type),
     ("java/lang/Thread", "start0", "()V", thread_start0),
     ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", thread_current),
     ("java/lang/Thread", "sleep", "(J)V", thread_sleep),
@@ -297,4 +300,11 @@ fn char_to_lower(_: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
 
 fn char_to_upper(_: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     Ok(Some(Value::Int(map_case(ch(a[0])?.0, true) as i32)))
+}
+
+fn new_like(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    let Some(src) = a[0].as_ref()? else { return Err(vm.npe()) };
+    let class = vm.heap.get(src).class;
+    let dst = vm.new_multi_array(class, &[a[1].as_int()?])?;
+    Ok(Some(Value::Ref(Some(dst))))
 }

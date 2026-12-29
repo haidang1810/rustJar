@@ -1,6 +1,9 @@
 package java.lang;
 
-public final class Float {
+public final class Float extends Number {
+    public static final Class TYPE = Primitive.type("float");
+    public static Float valueOf(float v) { return new Float(v); }
+
     public static final float POSITIVE_INFINITY = 1.0f / 0.0f;
     public static final float NEGATIVE_INFINITY = -1.0f / 0.0f;
     public static final float NaN = 0.0f / 0.0f;

@@ -1,6 +1,20 @@
 package java.lang;
 
-public final class Long {
+public final class Long extends Number {
+    public static final Class TYPE = Primitive.type("long");
+    public static Long valueOf(long v) { return new Long(v); }
+    public static Long valueOf(String s) { return new Long(parseLong(s)); }
+    public static String toHexString(long v) {
+        char[] digits = new char[16];
+        int i = digits.length;
+        do {
+            digits[--i] = "0123456789abcdef".charAt((int) (v & 15));
+            v >>>= 4;
+        } while (v != 0);
+        return new String(digits, i, digits.length - i);
+    }
+    public int intValue() { return (int) value; }
+
     public static final long MIN_VALUE = 0x8000000000000000L;
     public static final long MAX_VALUE = 0x7fffffffffffffffL;
     private final long value;

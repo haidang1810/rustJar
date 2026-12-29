@@ -484,8 +484,9 @@ fn g_blit(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
             let u = u0 + ux * i0 + uy * j;
             let v = v0 + vx * i0 + vy * j;
             let mut si = ((sy + v) * sw + sx + u) as isize;
-            let row = ((dy + j) * t.w + dx) as usize;
-            let dst = &mut t.px[row + i0 as usize..row + i1 as usize];
+            // dx can be negative when the sprite is clipped on the left.
+            let row = ((dy + j) * t.w + (dx + i0)) as usize;
+            let dst = &mut t.px[row..row + (i1 - i0) as usize];
             match (&src, copy) {
                 (Src::Argb(src), true) => {
                     for d in dst.iter_mut() {

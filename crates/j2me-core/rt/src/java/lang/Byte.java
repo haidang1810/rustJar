@@ -1,6 +1,13 @@
 package java.lang;
 
-public final class Byte {
+public final class Byte extends Number {
+    public static final Class TYPE = Primitive.type("byte");
+    public static Byte valueOf(byte v) { return new Byte(v); }
+    public int intValue() { return (int) value; }
+    public long longValue() { return (long) value; }
+    public float floatValue() { return (float) value; }
+    public double doubleValue() { return (double) value; }
+
     public static final byte MIN_VALUE = -128;
     public static final byte MAX_VALUE = 127;
     private final byte value;

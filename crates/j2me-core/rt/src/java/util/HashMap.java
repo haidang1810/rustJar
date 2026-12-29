@@ -5,7 +5,7 @@ package java.util;
  * order, which LinkedHashMap reuses (it may move entries to the end on access).
  */
 public class HashMap implements Map {
-    static final class Node implements Map.Entry {
+    static class Node implements Map.Entry {
         final int hash;
         final Object key;
         Object value;
@@ -37,16 +37,18 @@ public class HashMap implements Map {
                 return false;
             }
             Map.Entry e = (Map.Entry) o;
+            Object key = getKey();
             return (key == null ? e.getKey() == null : key.equals(e.getKey()))
                     && (value == null ? e.getValue() == null : value.equals(e.getValue()));
         }
 
         public int hashCode() {
+            Object key = getKey();
             return (key == null ? 0 : key.hashCode()) ^ (value == null ? 0 : value.hashCode());
         }
 
         public String toString() {
-            return key + "=" + value;
+            return getKey() + "=" + value;
         }
     }
 
@@ -77,7 +79,7 @@ public class HashMap implements Map {
         putAll(m);
     }
 
-    static int hash(Object k) {
+    int hash(Object k) {
         if (k == null) {
             return 0;
         }
@@ -85,10 +87,13 @@ public class HashMap implements Map {
         return h ^ (h >>> 16);
     }
 
-    final Node find(Object key) {
+    Node makeNode(int hash, Object key, Object value) { return new Node(hash, key, value); }
+    boolean sameKey(Object k, Object other) { return k == other || (k != null && k.equals(other)); }
+
+    Node find(Object key) {
         int h = hash(key);
         for (Node n = table[h & (table.length - 1)]; n != null; n = n.next) {
-            if (n.hash == h && (n.key == key || (key != null && key.equals(n.key)))) {
+            if (n.hash == h && sameKey(key, n.getKey())) {
                 return n;
             }
         }
@@ -133,6 +138,24 @@ public class HashMap implements Map {
         return n.value;
     }
 
+    public Object getOrDefault(Object key, Object fallback) {
+        Node n = find(key);
+        if (n == null) return fallback;
+        accessed(n);
+        return n.value;
+    }
+
+    public Object replace(Object key, Object value) {
+        return containsKey(key) ? put(key, value) : null;
+    }
+
+    public boolean replace(Object key, Object old, Object value) {
+        Node n = find(key);
+        if (n == null || (old == null ? n.value != null : !old.equals(n.value))) return false;
+        put(key, value);
+        return true;
+    }
+
     public Object put(Object key, Object value) {
         Node n = find(key);
         if (n != null) {
@@ -145,7 +168,7 @@ public class HashMap implements Map {
             resize();
         }
         int h = hash(key);
-        n = new Node(h, key, value);
+        n = makeNode(h, key, value);
         int i = h & (table.length - 1);
         n.next = table[i];
         table[i] = n;
@@ -257,7 +280,7 @@ public class HashMap implements Map {
             }
             last = next;
             next = next.after;
-            return kind == KEYS ? last.key : kind == VALUES ? last.value : (Object) last;
+            return kind == KEYS ? last.getKey() : kind == VALUES ? last.value : (Object) last;
         }
 
         public void remove() {
@@ -365,8 +388,8 @@ public class HashMap implements Map {
             return false;
         }
         for (Node n = head; n != null; n = n.after) {
-            Object v = m.get(n.key);
-            if (n.value == null ? (v != null || !m.containsKey(n.key)) : !n.value.equals(v)) {
+            Object v = m.get(n.getKey());
+            if (n.value == null ? (v != null || !m.containsKey(n.getKey())) : !n.value.equals(v)) {
                 return false;
             }
         }
@@ -387,7 +410,7 @@ public class HashMap implements Map {
             if (n != head) {
                 b.append(", ");
             }
-            b.append(n.key).append('=').append(n.value);
+            b.append(n.getKey()).append('=').append(n.value);
         }
         return b.append('}').toString();
     }

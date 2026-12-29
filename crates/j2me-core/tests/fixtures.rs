@@ -76,6 +76,13 @@ fn expected(main: &str) -> String {
 }
 
 #[test]
+fn offline_runtime_matches_jvm() {
+    let out = run("OfflineRuntime");
+    assert_eq!(out.err, "");
+    assert_matches_jvm("OfflineRuntime", &out);
+}
+
+#[test]
 fn hello_world() {
     let out = run("HelloWorld");
     assert_eq!(out.out, "Hello World\n");

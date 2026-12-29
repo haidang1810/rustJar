@@ -34,6 +34,15 @@ public class File {
         return i < 0 ? path : path.substring(i + 1);
     }
 
+    public File getParentFile() {
+        int i = path.lastIndexOf('/');
+        if (i < 0 || path.length() == 1) return null;
+        return new File(path.substring(0, Math.max(1, i)));
+    }
+
+    public boolean createNewFile() throws IOException { throw new IOException("No filesystem"); }
+    public boolean renameTo(File dest) { return false; }
+
     public boolean exists() {
         return false;
     }

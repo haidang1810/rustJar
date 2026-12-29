@@ -223,9 +223,13 @@ Cần nhanh hơn nữa thì nói chuyện trực tiếp với giả lập qua TC
 | Lưu trữ | `RecordStore` (save game ghi ra file) |
 | Mạng | `socket://`, `http://` |
 | Âm thanh (MMAPI) | WAV, MIDI, chuỗi tone, `Manager.playTone` |
-| Java SE thường gặp | `StringBuilder`, `ArrayList`, `HashMap`, `String.format`, reflection cơ bản… |
+| Java SE thường gặp | `StringBuilder`, `ArrayList`, `HashMap`, `WeakHashMap`, `String.format`, `CRC32`, luồng đọc và ghi có bộ đệm, reflection cơ bản |
+| Đa luồng | Một số phương thức của `ThreadLocal`, `LinkedBlockingDeque`, `ConcurrentHashMap`, `CopyOnWriteArrayList`, `ReentrantLock` và bộ hẹn giờ dùng một luồng |
+
+rustJar chỉ triển khai một phần API Java SE. Game có thể lưu dữ liệu lâu dài bằng `RecordStore` (RMS). Các lớp `java.io.File` và `FileOutputStream` không cho game ghi trực tiếp ra hệ thống tệp của máy.
 
 **Chưa hỗ trợ:**
+- MP3 (`audio/mpeg`)
 - `https://`
 - Nokia UI API (`com.nokia.mid.ui`)
 - bản cửa sổ cho Linux (X11)

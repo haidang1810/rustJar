@@ -147,13 +147,20 @@ public class ArrayList implements List {
 
     public Object[] toArray(Object[] a) {
         if (a.length < size) {
-            a = new Object[size];
+            a = Arrays.copyOf(a, size);
         }
         System.arraycopy(data, 0, a, 0, size);
         if (a.length > size) {
             a[size] = null;
         }
         return a;
+    }
+
+    public void sort(Comparator comparator) { Collections.sort(this, comparator); }
+    public boolean removeAll(Collection c) {
+        int before = size();
+        for (int i = before - 1; i >= 0; i--) if (c.contains(get(i))) remove(i);
+        return before != size();
     }
 
     public Iterator iterator() {

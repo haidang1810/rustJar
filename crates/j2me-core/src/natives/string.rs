@@ -89,7 +89,7 @@ fn set_string(vm: &mut Vm, o: ObjId, units: &[u16]) {
 static STRING: NClass = NClass {
     name: "java/lang/String",
     sup: Some("java/lang/Object"),
-    ifaces: &[],
+    ifaces: &["java/lang/CharSequence"],
     flags: ACC_PUBLIC | ACC_FINAL,
     fields: &[],
     methods: &[
@@ -121,9 +121,12 @@ static STRING: NClass = NClass {
         NMethod("lastIndexOf", "(II)I", P, Some(s_last_index_of_c_from)),
         NMethod("lastIndexOf", "(Ljava/lang/String;)I", P, Some(s_last_index_of_s)),
         NMethod("substring", "(I)Ljava/lang/String;", P, Some(s_substring)),
+        NMethod("subSequence", "(II)Ljava/lang/CharSequence;", P, Some(s_substring2)),
         NMethod("substring", "(II)Ljava/lang/String;", P, Some(s_substring2)),
         NMethod("concat", "(Ljava/lang/String;)Ljava/lang/String;", P, Some(s_concat)),
         NMethod("replace", "(CC)Ljava/lang/String;", P, Some(s_replace)),
+        NMethod("contains", "(Ljava/lang/CharSequence;)Z", P, Some(s_contains)),
+        NMethod("toLowerCase", "(Ljava/util/Locale;)Ljava/lang/String;", P, Some(s_lower)),
         NMethod("toLowerCase", "()Ljava/lang/String;", P, Some(s_lower)),
         NMethod("toUpperCase", "()Ljava/lang/String;", P, Some(s_upper)),
         NMethod("trim", "()Ljava/lang/String;", P, Some(s_trim)),
@@ -306,6 +309,15 @@ fn s_index_of_c(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
 fn s_index_of_c_from(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
     let h = units_of(vm, a[0])?;
     ret_int(index_of(&h, &[a[1].as_int()? as u16], a[2].as_int()?))
+}
+
+fn s_contains(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
+    if a[1].as_ref()?.is_none() {
+        return Err(vm.npe());
+    }
+    let s = s_value_of_o(vm, t, &a[1..])?.unwrap();
+    let pos = s_index_of_s(vm, t, &[a[0], s])?.unwrap().as_int()?;
+    Ok(Some(Value::Int((pos >= 0) as i32)))
 }
 
 fn s_index_of_s(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {

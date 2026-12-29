@@ -1,6 +1,62 @@
 package java.util;
 
-public class Vector {
+public class Vector implements List {
+    public Object get(int i) { return elementAt(i); }
+    public synchronized Object set(int i, Object x) {
+        Object old = elementAt(i);
+        setElementAt(x, i);
+        return old;
+    }
+    public boolean add(Object x) { addElement(x); return true; }
+    public void add(int i, Object x) { insertElementAt(x, i); }
+    public synchronized Object remove(int i) {
+        Object old = elementAt(i);
+        removeElementAt(i);
+        return old;
+    }
+    public boolean remove(Object x) { return removeElement(x); }
+    public void clear() { removeAllElements(); }
+    public synchronized Object[] toArray() {
+        Object[] a = new Object[elementCount];
+        copyInto(a);
+        return a;
+    }
+    public synchronized Object[] toArray(Object[] a) {
+        if (a.length < elementCount) a = Arrays.copyOf(a, elementCount);
+        copyInto(a);
+        if (a.length > elementCount) a[elementCount] = null;
+        return a;
+    }
+    public synchronized boolean addAll(Collection c) {
+        Object[] a = c.toArray();
+        for (int i=0; i<a.length; i++) addElement(a[i]);
+        return a.length > 0;
+    }
+    public void sort(Comparator comparator) { Collections.sort(this, comparator); }
+    public boolean removeAll(Collection c) {
+        int before = size();
+        for (int i = before - 1; i >= 0; i--) if (c.contains(get(i))) remove(i);
+        return before != size();
+    }
+
+    public Iterator iterator() {
+        return new Iterator() {
+            int cursor;
+            boolean removable;
+            public boolean hasNext() { return cursor < size(); }
+            public Object next() {
+                if (!hasNext()) throw new NoSuchElementException();
+                removable = true;
+                return elementAt(cursor++);
+            }
+            public void remove() {
+                if (!removable) throw new IllegalStateException();
+                removeElementAt(--cursor);
+                removable = false;
+            }
+        };
+    }
+
     protected Object[] elementData;
     protected int elementCount;
     protected int capacityIncrement;

@@ -777,7 +777,7 @@ impl Vm {
     }
 
     /// Allocate an array of class `array_class` (e.g. `[[I`) with the given dimensions.
-    fn new_multi_array(&mut self, array_class: ClassId, dims: &[i32]) -> JResult<ObjId> {
+    pub(crate) fn new_multi_array(&mut self, array_class: ClassId, dims: &[i32]) -> JResult<ObjId> {
         let n = dims[0];
         if n < 0 {
             return Err(self.throw("java/lang/NegativeArraySizeException", Some(&n.to_string())));

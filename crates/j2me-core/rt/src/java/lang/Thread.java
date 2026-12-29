@@ -11,6 +11,7 @@ public class Thread implements Runnable {
     private int priority = NORM_PRIORITY;
     private boolean started;
     private static int counter;
+    java.util.WeakHashMap locals;
 
     public Thread() { this(null, null); }
     public Thread(Runnable target) { this(target, null); }
@@ -23,6 +24,21 @@ public class Thread implements Runnable {
 
     public void run() {
         if (target != null) target.run();
+    }
+
+    /** Lifecycle states exposed by the green-thread scheduler. */
+    public static final class State {
+        public static final State NEW = new State("NEW");
+        public static final State RUNNABLE = new State("RUNNABLE");
+        public static final State TERMINATED = new State("TERMINATED");
+        private final String name;
+        private State(String name) { this.name = name; }
+        public String toString() { return name; }
+    }
+
+    public State getState() {
+        if (!started) return State.NEW;
+        return isAlive() ? State.RUNNABLE : State.TERMINATED;
     }
 
     public synchronized void start() {

@@ -12,6 +12,9 @@ public interface Map {
 
     Object get(Object key);
 
+    Object getOrDefault(Object key, Object fallback);
+    Object replace(Object key, Object value);
+    boolean replace(Object key, Object old, Object value);
     Object put(Object key, Object value);
 
     Object remove(Object key);

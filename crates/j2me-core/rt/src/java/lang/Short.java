@@ -1,6 +1,13 @@
 package java.lang;
 
-public final class Short {
+public final class Short extends Number {
+    public static final Class TYPE = Primitive.type("short");
+    public static Short valueOf(short v) { return new Short(v); }
+    public int intValue() { return (int) value; }
+    public long longValue() { return (long) value; }
+    public float floatValue() { return (float) value; }
+    public double doubleValue() { return (double) value; }
+
     public static final short MIN_VALUE = -32768;
     public static final short MAX_VALUE = 32767;
     private final short value;
