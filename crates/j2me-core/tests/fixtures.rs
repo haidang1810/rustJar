@@ -76,6 +76,13 @@ fn expected(main: &str) -> String {
 }
 
 #[test]
+fn enum_runtime_matches_jvm() {
+    let out = run("EnumRuntime");
+    assert_eq!(out.err, "");
+    assert_matches_jvm("EnumRuntime", &out);
+}
+
+#[test]
 fn offline_runtime_matches_jvm() {
     let out = run("OfflineRuntime");
     assert_eq!(out.err, "");

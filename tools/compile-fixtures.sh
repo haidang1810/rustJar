@@ -3,7 +3,9 @@
 # and record the expected output from a real JVM next to each program.
 set -e
 cd "$(dirname "$0")/../crates/j2me-core/tests/fixtures"
-javac -nowarn -Xlint:-options -encoding UTF-8 -source 1.3 -target 1.3 -cp ../../rt/rt.jar -d . *.java
+# Enum syntax requires a newer source level than the CLDC fixtures.
+javac -nowarn -Xlint:-options -encoding UTF-8 -source 1.7 -target 1.7 -d . EnumRuntime.java
+javac -nowarn -Xlint:-options -encoding UTF-8 -source 1.3 -target 1.3 -cp ../../rt/rt.jar -d . $(find . -maxdepth 1 -name '*.java' ! -name EnumRuntime.java)
 for f in *.java; do
   c="${f%.java}"
   if grep -q "public static void main" "$f"; then

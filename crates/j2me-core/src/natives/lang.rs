@@ -126,6 +126,9 @@ static CLASS: NClass = NClass {
     flags: ACC_PUBLIC | ACC_FINAL,
     fields: &[],
     methods: &[
+        NMethod("getSuperclass", "()Ljava/lang/Class;", P, Some(class_get_superclass)),
+        NMethod("isEnum", "()Z", P, Some(class_is_enum)),
+        NMethod("getEnumConstants", "()[Ljava/lang/Object;", P, Some(class_enum_constants)),
         NMethod("getName", "()Ljava/lang/String;", P, Some(class_get_name)),
         NMethod("toString", "()Ljava/lang/String;", P, Some(class_to_string)),
         NMethod("forName", "(Ljava/lang/String;)Ljava/lang/Class;", PS, Some(class_for_name)),
@@ -146,6 +149,41 @@ fn class_of(vm: &Vm, v: Value) -> JResult<crate::class::ClassId> {
         ObjKind::ClassObj(c) => Ok(c),
         _ => bad("not a Class object"),
     }
+}
+
+fn class_get_superclass(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    let cl = vm.class(class_of(vm, a[0])?);
+    let parent = cl.super_class.filter(|_| cl.flags & ACC_INTERFACE == 0);
+    Ok(Some(Value::Ref(parent.map(|c| vm.class_object(c)))))
+}
+
+fn is_enum(vm: &Vm, c: crate::class::ClassId) -> bool {
+    const ACC_ENUM: u16 = 0x4000;
+    let cl = vm.class(c);
+    cl.flags & ACC_ENUM != 0 && cl.super_class.is_some_and(|p| vm.class(p).name.as_ref() == "java/lang/Enum")
+}
+
+fn class_is_enum(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
+    Ok(Some(Value::Int(is_enum(vm, class_of(vm, a[0])?) as i32)))
+}
+
+fn class_enum_constants(vm: &mut Vm, t: &mut Thread, a: &[Value]) -> R {
+    let c = class_of(vm, a[0])?;
+    if !is_enum(vm, c) {
+        return Ok(Some(Value::Ref(None)));
+    }
+    // javac generates a static values() returning a fresh, correctly typed array.
+    let desc = format!("()[L{};", vm.class(c).name);
+    let sel = vm.selector("values", &desc);
+    let Some(index) = vm.class(c).find_method(sel) else {
+        return Ok(Some(Value::Ref(None)));
+    };
+    let m = crate::class::MethodId { class: c, index };
+    if vm.method(m).flags & ACC_STATIC == 0 {
+        return Ok(Some(Value::Ref(None)));
+    }
+    vm.init_class_nested(t, c)?;
+    vm.invoke_nested(t, m, &[])
 }
 
 fn class_get_name(vm: &mut Vm, _: &mut Thread, a: &[Value]) -> R {
